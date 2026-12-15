@@ -1,0 +1,89 @@
+diff --git a/celt/vq.c b/celt/vq.c
+index f657b42322fb63cb9d2cea8c071b282149937eda..94540d370d57d16f0d33c0bb1ef8ac620639f28c 100644
+--- a/celt/vq.c
++++ b/celt/vq.c
+@@ -40,6 +40,12 @@
+ #include "pitch.h"
+ #include "SigProc_FIX.h"
+ 
++#if !defined(FIXED_POINT) && defined(__aarch64__) && \
++    defined(__ARM_FEATURE_SVE) && defined(OPUS_ARM_MAY_HAVE_SVE256_INTR)
++#include <arm_sve.h>
++#define OPUS_VQ_NORMALISE_SVE 1
++#endif
++
+ #if !defined(FIXED_POINT) && !defined(OVERRIDE_vq_exp_rotation1) && \
+     defined(__aarch64__) && defined(__ARM_NEON) && \
+     (defined(OPUS_ARM_PRESUME_NEON_INTR) || defined(OPUS_ARM_MAY_HAVE_NEON_INTR))
+@@ -288,7 +294,7 @@ void exp_rotation(celt_norm *X, int len, int dir, int stride, int K, int spread)
+ 
+ /** Normalizes the decoded integer pvq codeword to unit norm. */
+ static void normalise_residual(int * OPUS_RESTRICT iy, celt_norm * OPUS_RESTRICT X,
+-      int N, opus_val32 Ryy, opus_val32 gain, int shift)
++      int N, opus_val32 Ryy, opus_val32 gain, int shift, int decode)
+ {
+    int i;
+ #ifdef FIXED_POINT
+@@ -304,6 +310,26 @@ static void normalise_residual(int * OPUS_RESTRICT iy, celt_norm * OPUS_RESTRICT
+    g = MULT32_32_Q31(celt_rsqrt_norm32(t),gain);
+    i=0;
+    (void)shift;
++   (void)decode;
++#ifdef OPUS_VQ_NORMALISE_SVE
++   if (decode)
++   {
++      opus_uint64 index = 0;
++      opus_uint64 width = svcntw();
++      opus_uint64 length = (opus_uint64)N;
++      svbool_t all = svptrue_b32();
++      svbool_t active = svwhilelt_b32_u64(index, length);
++      do {
++         svfloat32_t values = svcvt_f32_s32_x(active, svld1_s32(active, iy+index));
++         /* Reuse the converted register as the multiply destination. */
++         values = svmul_n_f32_m(active, values, g);
++         svst1_f32(active, X+index, values);
++         index += width;
++         active = svwhilelt_b32_u64(index, length);
++      } while (svptest_any(all, active));
++      return;
++   }
++#endif
+ #if defined(FIXED_POINT) && defined(ENABLE_QEXT)
+    if (shift>0) {
+       int tot_shift = NORM_SHIFT+1-k-shift;
+@@ -722,7 +748,7 @@ unsigned alg_quant(celt_norm *X, int N, int K, int spread, int B, ec_enc *enc,
+       encode_pulses(iy, N, K, enc);
+       ec_enc_uint(ext_enc, refine+(up-1)/2, up);
+       if (resynth)
+-         normalise_residual(up_iy, X, N, yy, gain, yy_shift);
++         normalise_residual(up_iy, X, N, yy, gain, yy_shift, 0);
+    } else if (extra_bits >= 2) {
+       int i;
+       VARDECL(int, up_iy);
+@@ -739,7 +765,7 @@ unsigned alg_quant(celt_norm *X, int N, int K, int spread, int B, ec_enc *enc,
+       for (i=0;i<N-1;i++) ec_enc_refine(ext_enc, refine[i], up, extra_bits, use_entropy);
+       if (iy[N-1]==0) ec_enc_bits(ext_enc, up_iy[N-1]<0, 1);
+       if (resynth)
+-         normalise_residual(up_iy, X, N, yy, gain, yy_shift);
++         normalise_residual(up_iy, X, N, yy, gain, yy_shift, 0);
+    } else
+ #endif
+    {
+@@ -747,7 +773,7 @@ unsigned alg_quant(celt_norm *X, int N, int K, int spread, int B, ec_enc *enc,
+       collapse_mask = extract_collapse_mask(iy, N, B);
+       encode_pulses(iy, N, K, enc);
+       if (resynth)
+-         normalise_residual(iy, X, N, yy, gain, 0);
++         normalise_residual(iy, X, N, yy, gain, 0, 0);
+    }
+ 
+    if (resynth)
+@@ -826,7 +852,7 @@ unsigned alg_unquant(celt_norm *X, int N, int K, int spread, int B,
+ #endif
+    }
+ #endif
+-   normalise_residual(iy, X, N, Ryy, gain, yy_shift);
++   normalise_residual(iy, X, N, Ryy, gain, yy_shift, 1);
+    exp_rotation_impl(X, N, -1, B, K, spread ARG_ROTATION_CACHE(rotation_cache));
+    collapse_mask = extract_collapse_mask(iy, N, B);
+    RESTORE_STACK;
