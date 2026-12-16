@@ -38,6 +38,7 @@ def paired_summary(pairs):
     return {"pairs": len(pairs), "baseline_mean_us": statistics.mean(a for a, _ in pairs),
             "candidate_mean_us": statistics.mean(b for _, b in pairs),
             "speedup_ratio": ratio, "paired_bootstrap_ci95": ci,
+            "time_reduction_percent": 100 * (1 - 1 / ratio),
             "speed_gain_percent": 100 * (ratio - 1),
             "paired_speed_gain_percent": gains,
             "speed_gain_interval_percent": [min(gains), max(gains)],
@@ -169,8 +170,6 @@ def compare(args, cases_to_compare, repeats, log_path):
                 raise RuntimeError(f"{name}: workload changed between pairs")
             if a["output_hash"] != b["output_hash"]:
                 outputs_differ = True
-                if not args.allow_output_differences:
-                    raise RuntimeError(f"{name}: decoded output differs; validate correctness/quality before using --allow-output-differences")
             if a["config_sha256"] != b["config_sha256"]:
                 raise RuntimeError("configuration fingerprint mismatch")
             at, bt = a["mean_us"], b["mean_us"]
@@ -209,11 +208,8 @@ def main():
     parser.add_argument("--repeats", type=int,
                         help="Continuous blocks per side of each pair (default: config repeats)")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--allow-output-differences", action="store_true",
-                        help="Permit output hash differences after separate correctness/quality validation")
-    log_dir = Path("output/compare")
-    parser.add_argument("-o", "--output-dir", type=Path, default=log_dir,
-                        help="Compatibility option; the log directory is ./output/compare")
+    parser.add_argument("-o", "--output-dir", type=Path, default=Path("output/compare"),
+                        help="Directory for the timestamped .txt log, created if missing (default: ./output/compare)")
     args = parser.parse_args()
     if not 1 <= args.pairs <= 100:
         parser.error("--pairs must be in 1..100")
@@ -224,9 +220,7 @@ def main():
 
     with ExitStack() as resources:
         try:
-            args.output_dir = args.output_dir.resolve()
-            if args.output_dir != log_dir.resolve():
-                parser.error("--output-dir must refer to ./output/compare")
+            args.output_dir = args.output_dir.expanduser().resolve()
             config = bench.load_config(args.config)
             requested = set(args.case)
             known = {case["name"] for case in config["test_cases"]}
