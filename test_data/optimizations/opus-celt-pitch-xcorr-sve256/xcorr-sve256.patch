@@ -1,0 +1,100 @@
+--- a/celt/pitch.c
++++ b/celt/pitch.c
+@@ -48,6 +48,85 @@
+ #define OPUS_PITCH_FINE_NEON
+ #endif
+ 
++#if defined(OPUS_PITCH_FINE_NEON) && defined(__ARM_FEATURE_SVE) && \
++    defined(OPUS_ARM_MAY_HAVE_SVE256_INTR) && !defined(OPUS_DISABLE_PITCH_XCORR_SVE256)
++#include <arm_sve.h>
++#define OPUS_PITCH_XCORR_SVE256
++
++/* Eight independent accumulators, as in xcorr_kernel_avx, but each lane
++   represents a lag. This keeps the sample order of the AArch64 NEON loop
++   and avoids horizontal reductions. The caller checks for eight FP32 lanes.
++   groups is a compile-time constant (8, 4 or 2) at each call site. */
++static OPUS_INLINE void xcorr_block_sve256(const float *x, const float *y,
++      float *out, int len, int groups)
++{
++   const svbool_t all = svptrue_b32();
++   svfloat32_t s0 = svdup_n_f32(0.f), s1 = s0, s2 = s0, s3 = s0;
++   svfloat32_t s4 = s0, s5 = s0, s6 = s0, s7 = s0;
++   int j;
++
++   for (j=0;j<len;j++)
++   {
++      const svfloat32_t xj = svdup_n_f32(x[j]);
++      const float *p = y+j;
++      s0 = svmla_f32_x(all, s0, svld1_vnum_f32(all, p, 0), xj);
++      s1 = svmla_f32_x(all, s1, svld1_vnum_f32(all, p, 1), xj);
++      if (groups >= 4)
++      {
++         s2 = svmla_f32_x(all, s2, svld1_vnum_f32(all, p, 2), xj);
++         s3 = svmla_f32_x(all, s3, svld1_vnum_f32(all, p, 3), xj);
++      }
++      if (groups == 8)
++      {
++         s4 = svmla_f32_x(all, s4, svld1_vnum_f32(all, p, 4), xj);
++         s5 = svmla_f32_x(all, s5, svld1_vnum_f32(all, p, 5), xj);
++         s6 = svmla_f32_x(all, s6, svld1_vnum_f32(all, p, 6), xj);
++         s7 = svmla_f32_x(all, s7, svld1_vnum_f32(all, p, 7), xj);
++      }
++   }
++   svst1_vnum_f32(all, out, 0, s0);
++   svst1_vnum_f32(all, out, 1, s1);
++   if (groups >= 4)
++   {
++      svst1_vnum_f32(all, out, 2, s2);
++      svst1_vnum_f32(all, out, 3, s3);
++   }
++   if (groups == 8)
++   {
++      svst1_vnum_f32(all, out, 4, s4);
++      svst1_vnum_f32(all, out, 5, s5);
++      svst1_vnum_f32(all, out, 6, s6);
++      svst1_vnum_f32(all, out, 7, s7);
++   }
++}
++
++/* Only the coarse pitch search uses this path. Keep the existing dispatch
++   for small jobs, other vector lengths, and the last 0..15 lags.
++   Each full block reads at most y[len + max_pitch - 2]. */
++static void celt_pitch_xcorr_sve256(const float *x, const float *y,
++      float *xcorr, int len, int max_pitch, int arch)
++{
++   int i = 0;
++   if (len >= 8 && max_pitch >= 16 && svcntw() == 8)
++   {
++      for (;i<=max_pitch-64;i+=64)
++         xcorr_block_sve256(x, y+i, xcorr+i, len, 8);
++      if (max_pitch-i >= 32)
++      {
++         xcorr_block_sve256(x, y+i, xcorr+i, len, 4);
++         i += 32;
++      }
++      if (max_pitch-i >= 16)
++      {
++         xcorr_block_sve256(x, y+i, xcorr+i, len, 2);
++         i += 16;
++      }
++   }
++   if (i < max_pitch)
++      celt_pitch_xcorr(x, y+i, xcorr+i, len, max_pitch-i, arch);
++}
++#endif
++
+ static void find_best_pitch(opus_val32 *xcorr, opus_val16 *y, int len,
+                             int max_pitch, int *best_pitch
+ #ifdef FIXED_POINT
+@@ -482,7 +561,11 @@
+ #ifdef OPUS_PITCH_FINE_NEON
+    /* An empty decimated input has zero correlation at every lag. */
+    if (len>>2)
++#ifdef OPUS_PITCH_XCORR_SVE256
++      celt_pitch_xcorr_sve256(x_lp4, y_lp4, xcorr, len>>2, max_pitch>>2, arch);
++#else
+       celt_pitch_xcorr(x_lp4, y_lp4, xcorr, len>>2, max_pitch>>2, arch);
++#endif
+    else
+       OPUS_CLEAR(xcorr, max_pitch>>2);
+ #else
