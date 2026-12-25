@@ -31,6 +31,11 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "SigProc_FLP.h"
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SVE) && defined(OPUS_ARM_MAY_HAVE_NEON_INTR)
+# include <arm_sve.h>
+# define SILK_ENERGY_SVE256
+#endif
+
 /* sum of squares of a silk_float array, with result as double */
 double silk_energy_FLP(
     const silk_float    *data,
@@ -40,13 +45,47 @@ double silk_energy_FLP(
     opus_int i;
     double   result;
 
-    /* 4x unrolled loop */
     result = 0.0;
-    for( i = 0; i < dataSize - 3; i += 4 ) {
-        result += data[ i + 0 ] * (double)data[ i + 0 ] +
-                  data[ i + 1 ] * (double)data[ i + 1 ] +
-                  data[ i + 2 ] * (double)data[ i + 2 ] +
-                  data[ i + 3 ] * (double)data[ i + 3 ];
+#ifdef SILK_ENERGY_SVE256
+    /* Match the two independent FP64 accumulators of the AVX2 dot product.
+       At VL=256 each half of an FP32 load widens to four FP64 lanes. */
+    if( svcntd() == 4 && dataSize >= 4 ) {
+        const svbool_t all = svptrue_b64();
+        svfloat64_t lo = svdup_n_f64( 0.0 );
+        svfloat64_t hi = svdup_n_f64( 0.0 );
+        svfloat64_t sum;
+
+        /* FCVT widens even FP32 lanes. ZIP1/ZIP2 place samples 0..3
+           and 4..7 into those lanes, respectively. */
+        for( i = 0; i <= dataSize - 8; i += 8 ) {
+            const svfloat32_t a = svld1_f32( svptrue_b32(), &data[ i ] );
+            const svfloat64_t a_lo = svcvt_f64_f32_x( all, svzip1_f32( a, a ) );
+            const svfloat64_t a_hi = svcvt_f64_f32_x( all, svzip2_f32( a, a ) );
+            lo = svmla_f64_x( all, lo, a_lo, a_lo );
+            hi = svmla_f64_x( all, hi, a_hi, a_hi );
+        }
+        if( i <= dataSize - 4 ) {
+            const svbool_t four = svptrue_pat_b32( SV_VL4 );
+            const svfloat32_t a = svld1_f32( four, &data[ i ] );
+            const svfloat64_t a_lo = svcvt_f64_f32_x( all, svzip1_f32( a, a ) );
+            lo = svmla_f64_x( all, lo, a_lo, a_lo );
+            i += 4;
+        }
+
+        /* AVX2 combines lanes (0+2) and (1+3) before the final add. */
+        sum = svadd_f64_x( all, lo, hi );
+        sum = svadd_f64_x( all, sum, svext_f64( sum, sum, 2 ) );
+        result = svaddv_f64( svptrue_pat_b64( SV_VL2 ), sum );
+    } else
+#endif
+    {
+        /* 4x unrolled loop */
+        for( i = 0; i < dataSize - 3; i += 4 ) {
+            result += data[ i + 0 ] * (double)data[ i + 0 ] +
+                      data[ i + 1 ] * (double)data[ i + 1 ] +
+                      data[ i + 2 ] * (double)data[ i + 2 ] +
+                      data[ i + 3 ] * (double)data[ i + 3 ];
+        }
     }
 
     /* add any remaining products */
