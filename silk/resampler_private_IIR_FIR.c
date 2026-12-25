@@ -33,6 +33,101 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "resampler_private.h"
 #include "stack_alloc.h"
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(OPUS_ARM_MAY_HAVE_NEON_INTR)
+# define SILK_FIR_INTERPOL_NEON
+# include <arm_neon.h>
+
+/* The second half of a phase is the reversed first half of its complement. */
+static OPUS_INLINE int16x8_t silk_fir_phase_neon( int phase )
+{
+    return vcombine_s16( vld1_s16( silk_resampler_frac_FIR_12[ phase ] ),
+        vrev64_s16( vld1_s16( silk_resampler_frac_FIR_12[ 11 - phase ] ) ) );
+}
+
+/* One lane per output of the same phase. Keep the two sums independent
+   until all eight signed 16x16 products have been accumulated in Q15. */
+static OPUS_INLINE int16x4_t silk_fir_four_neon( const int16x4_t *x, int16x8_t c )
+{
+    int32x4_t a = vmull_laneq_s16( x[ 0 ], c, 0 );
+    int32x4_t b = vmull_laneq_s16( x[ 1 ], c, 1 );
+    a = vmlal_laneq_s16( a, x[ 2 ], c, 2 );
+    b = vmlal_laneq_s16( b, x[ 3 ], c, 3 );
+    a = vmlal_laneq_s16( a, x[ 4 ], c, 4 );
+    b = vmlal_laneq_s16( b, x[ 5 ], c, 5 );
+    a = vmlal_laneq_s16( a, x[ 6 ], c, 6 );
+    b = vmlal_laneq_s16( b, x[ 7 ], c, 7 );
+    return vqrshrn_n_s32( vaddq_s32( a, b ), 15 );
+}
+
+/* Each period consumes 'step' samples from the 2x buffer and produces
+   'phases' outputs. Both are compile-time constants at the call sites.
+   x[t][j] = buf[t + j*step] for four successive periods. */
+static OPUS_INLINE opus_int16 *silk_fir_periodic_neon(
+    opus_int16 *out, const opus_int16 *buf, int n, int step, int phases )
+{
+    const int phase = 12 * ( step % phases ) / phases;
+    const int16x8_t c0 = silk_fir_phase_neon( 0 );
+    const int16x8_t c1 = silk_fir_phase_neon( phase );
+    const int16x8_t c2 = silk_fir_phase_neon( 12 - phase );
+    for( ; n > 0; n -= 4 * step, buf += 4 * step ) {
+        int16x4_t x[ 10 ];
+        if( step == 2 ) {
+            /* 16 -> 48 and 8 -> 24 kHz. Reuse the two interleaved streams
+               for phases 0, 8 and 4, at offsets 0, 0 and 1. */
+            const int16x4x2_t lo = vld2_s16( buf );
+            const int16x4x2_t hi = vld2_s16( buf + 8 );
+            x[ 0 ] = lo.val[ 0 ];
+            x[ 1 ] = lo.val[ 1 ];
+            x[ 2 ] = vext_s16( lo.val[ 0 ], hi.val[ 0 ], 1 );
+            x[ 3 ] = vext_s16( lo.val[ 1 ], hi.val[ 1 ], 1 );
+            x[ 4 ] = vext_s16( lo.val[ 0 ], hi.val[ 0 ], 2 );
+            x[ 5 ] = vext_s16( lo.val[ 1 ], hi.val[ 1 ], 2 );
+            x[ 6 ] = vext_s16( lo.val[ 0 ], hi.val[ 0 ], 3 );
+            x[ 7 ] = vext_s16( lo.val[ 1 ], hi.val[ 1 ], 3 );
+            x[ 8 ] = hi.val[ 0 ];
+        } else if( step == 4 ) {
+            const int16x4x4_t a = vld4_s16( buf );
+            const int16x4x4_t b = vld4_s16( buf + 4 );
+            const int16x4x4_t c = vld4_s16( buf + 8 );
+            int j;
+            for( j = 0; j < 4; j++ ) {
+                x[ j ] = a.val[ j ];
+                x[ 4 + j ] = b.val[ j ];
+            }
+            x[ 8 ] = c.val[ 0 ];
+            x[ 9 ] = c.val[ 1 ];
+        } else if( step == 3 ) {
+            const int16x4x3_t a = vld3_s16( buf );
+            const int16x4x3_t b = vld3_s16( buf + 3 );
+            const int16x4x3_t c = vld3_s16( buf + 6 );
+            int j;
+            for( j = 0; j < 3; j++ ) {
+                x[ j ] = a.val[ j ];
+                x[ 3 + j ] = b.val[ j ];
+                x[ 6 + j ] = c.val[ j ];
+            }
+        } else {
+            int j;
+            for( j = 0; j < 8; j++ ) x[ j ] = vld1_s16( buf + j );
+        }
+        if( phases == 3 ) {
+            int16x4x3_t y;
+            y.val[ 0 ] = silk_fir_four_neon( x, c0 );
+            y.val[ 1 ] = silk_fir_four_neon( x + step / 3, c1 );
+            y.val[ 2 ] = silk_fir_four_neon( x + 2 * step / 3, c2 );
+            vst3_s16( out, y );
+        } else {
+            int16x4x2_t y;
+            y.val[ 0 ] = silk_fir_four_neon( x, c0 );
+            y.val[ 1 ] = silk_fir_four_neon( x + step / 2, c1 );
+            vst2_s16( out, y );
+        }
+        out += 4 * phases;
+    }
+    return out;
+}
+#endif
+
 static OPUS_INLINE opus_int16 *silk_resampler_private_IIR_FIR_INTERPOL(
     opus_int16  *out,
     opus_int16  *buf,
@@ -43,6 +138,34 @@ static OPUS_INLINE opus_int16 *silk_resampler_private_IIR_FIR_INTERPOL(
     opus_int32 index_Q16, res_Q15;
     opus_int16 *buf_ptr;
     opus_int32 table_index;
+
+#ifdef SILK_FIR_INTERPOL_NEON
+    /* The Q16 increment is rounded up. In at most 320 input positions
+       (10 ms at 16 kHz, doubled), even 960 outputs drift by less than
+       960/65536 of a sample, below one 1/12 phase. The phase and input
+       indices therefore match the scalar loop exactly. Use that loop for
+       all other increments and for blocks with incomplete groups. */
+    const int n = max_index_Q16 >> 16;
+    if( n <= 320 ) {
+        switch( index_increment_Q16 ) {
+        case 43691: /* 2/3 */
+            if( n % 8 == 0 ) return silk_fir_periodic_neon( out, buf, n, 2, 3 );
+            break;
+        case 87382: /* 4/3 */
+            if( n % 16 == 0 ) return silk_fir_periodic_neon( out, buf, n, 4, 3 );
+            break;
+        case 32768: /* 1/2 */
+            if( n % 4 == 0 ) return silk_fir_periodic_neon( out, buf, n, 1, 2 );
+            break;
+        case 21846: /* 1/3 */
+            if( n % 4 == 0 ) return silk_fir_periodic_neon( out, buf, n, 1, 3 );
+            break;
+        case 98304: /* 3/2 */
+            if( n % 12 == 0 ) return silk_fir_periodic_neon( out, buf, n, 3, 2 );
+            break;
+        }
+    }
+#endif
 
     /* Interpolate upsampled signal and store in output array */
     for( index_Q16 = 0; index_Q16 < max_index_Q16; index_Q16 += index_increment_Q16 ) {

@@ -32,6 +32,28 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "SigProc_FIX.h"
 #include "resampler_private.h"
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(OPUS_ARM_MAY_HAVE_NEON_INTR)
+# define SILK_UP2_HQ_NEON
+# include <arm_neon.h>
+
+/* The lanes hold the even and odd branches, not successive input samples.
+   SQDMULH(y, c * 2^15) gives floor(y * c / 2^16), just like SMULWB.
+   The last section uses y + SMULWB(y, c), so fold 65536 into c there.
+   All effective coefficients are in [0, 65535], hence no saturation. */
+static OPUS_INLINE int32x2_t silk_up2_step_neon(
+    int32x2_t x, int32x2x3_t *state, const int32x2x3_t *coef )
+{
+    int i;
+    for( i = 0; i < 3; i++ ) {
+        const int32x2_t prev = state->val[ i ];
+        const int32x2_t delta = vqdmulh_s32( vsub_s32( x, prev ), coef->val[ i ] );
+        state->val[ i ] = vadd_s32( x, delta );
+        x = vadd_s32( prev, delta );
+    }
+    return x;
+}
+#endif
+
 /* Upsample by a factor 2, high quality */
 /* Uses 2nd order allpass filters for the 2x upsampling, followed by a      */
 /* notch filter just above Nyquist.                                         */
@@ -43,7 +65,11 @@ void silk_resampler_private_up2_HQ(
 )
 {
     opus_int32 k;
+#ifdef SILK_UP2_HQ_NEON
+    int32x2x3_t state, coef;
+#else
     opus_int32 in32, out32_1, out32_2, Y, X;
+#endif
 
     silk_assert( silk_resampler_up2_hq_0[ 0 ] > 0 );
     silk_assert( silk_resampler_up2_hq_0[ 1 ] > 0 );
@@ -52,6 +78,33 @@ void silk_resampler_private_up2_HQ(
     silk_assert( silk_resampler_up2_hq_1[ 1 ] > 0 );
     silk_assert( silk_resampler_up2_hq_1[ 2 ] < 0 );
 
+#ifdef SILK_UP2_HQ_NEON
+    if( len <= 0 ) return;
+    state = vld3_s32( S );
+    for( k = 0; k < 3; k++ ) {
+        const int add = k == 2 ? 65536 : 0;
+        const int32x2_t pair = { ( silk_resampler_up2_hq_0[ k ] + add ) * 32768,
+                                 ( silk_resampler_up2_hq_1[ k ] + add ) * 32768 };
+        coef.val[ k ] = pair;
+    }
+    for( k = 0; k <= len - 4; k += 4 ) {
+        const int32x4_t x = vshll_n_s16( vld1_s16( in + k ), 10 );
+        const int32x2_t a = silk_up2_step_neon( vdup_laneq_s32( x, 0 ), &state, &coef );
+        const int32x2_t b = silk_up2_step_neon( vdup_laneq_s32( x, 1 ), &state, &coef );
+        const int32x2_t c = silk_up2_step_neon( vdup_laneq_s32( x, 2 ), &state, &coef );
+        const int32x2_t d = silk_up2_step_neon( vdup_laneq_s32( x, 3 ), &state, &coef );
+        const int16x4_t ab = vqrshrn_n_s32( vcombine_s32( a, b ), 10 );
+        vst1q_s16( out + 2 * k, vqrshrn_high_n_s32( ab, vcombine_s32( c, d ), 10 ) );
+    }
+    for( ; k < len; k++ ) {
+        const int32x2_t x = vdup_n_s32( (opus_int32)in[ k ] * 1024 );
+        const int32x2_t y = silk_up2_step_neon( x, &state, &coef );
+        const int16x4_t pair = vqrshrn_n_s32( vcombine_s32( y, y ), 10 );
+        vst1_lane_s16( out + 2 * k,     pair, 0 );
+        vst1_lane_s16( out + 2 * k + 1, pair, 1 );
+    }
+    vst3_s32( S, state );
+#else
     /* Internal variables and state are in Q10 format */
     for( k = 0; k < len; k++ ) {
         /* Convert to Q10 */
@@ -99,6 +152,7 @@ void silk_resampler_private_up2_HQ(
         /* Apply gain in Q15, convert back to int16 and store to output */
         out[ 2 * k + 1 ] = (opus_int16)silk_SAT16( silk_RSHIFT_ROUND( out32_1, 10 ) );
     }
+#endif
 }
 
 void silk_resampler_private_up2_HQ_wrapper(
