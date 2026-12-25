@@ -31,8 +31,23 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "main.h"
 
+#if defined(__AARCH64EL__) && defined(__ARM_NEON) && defined(OPUS_ARM_MAY_HAVE_NEON_INTR) && (defined(__GNUC__) || defined(__clang__))
+# define SILK_SIGN_MASK_NEON
+# include <arm_neon.h>
+
+/* One bit in each nibble marks a positive pulse. On little-endian AArch64
+   the lowest bit corresponds to the earliest sample in the block. */
+static OPUS_INLINE opus_uint64 silk_positive_mask_neon( const opus_int16 *q )
+{
+    const uint16x8_t lo = vcgtzq_s16( vld1q_s16( q ) );
+    const uint16x8_t hi = vcgtzq_s16( vld1q_s16( q + 8 ) );
+    const uint8x16_t bytes = vmovn_high_u16( vmovn_u16( lo ), hi );
+    const uint8x8_t nibbles = vshrn_n_u16( vreinterpretq_u16_u8( bytes ), 4 );
+    return vget_lane_u64( vreinterpret_u64_u8( nibbles ), 0 ) & 0x1111111111111111ULL;
+}
+#endif
+
 /*#define silk_enc_map(a)                ((a) > 0 ? 1 : 0)*/
-/*#define silk_dec_map(a)                ((a) > 0 ? 1 : -1)*/
 /* shifting avoids if-statement */
 #define silk_enc_map(a)                  ( silk_RSHIFT( (a), 15 ) + 1 )
 #define silk_dec_map(a)                  ( silk_LSHIFT( (a),  1 ) - 1 )
@@ -82,11 +97,9 @@ void silk_decode_signs(
 )
 {
     opus_int         i, j, p;
-    opus_uint8       icdf[ 2 ];
     opus_int16       *q_ptr;
     const opus_uint8 *icdf_ptr;
 
-    icdf[ 1 ] = 0;
     q_ptr = pulses;
     i = silk_SMULBB( 7, silk_ADD_LSHIFT( quantOffsetType, signalType, 1 ) );
     icdf_ptr = &silk_sign_iCDF[ i ];
@@ -94,21 +107,22 @@ void silk_decode_signs(
     for( i = 0; i < length; i++ ) {
         p = sum_pulses[ i ];
         if( p > 0 ) {
-            icdf[ 0 ] = icdf_ptr[ silk_min( p & 0x1F, 6 ) ];
+            const opus_uint8 prob = icdf_ptr[ silk_min( p & 0x1F, 6 ) ];
+#ifdef SILK_SIGN_MASK_NEON
+            opus_uint64 mask = silk_positive_mask_neon( q_ptr );
+            /* Range symbols must still be consumed in increasing sample order. */
+            while( mask != 0 ) {
+                j = __builtin_ctzll( mask ) >> 2;
+                mask &= mask - 1;
+                q_ptr[ j ] *= silk_dec_map( ec_dec_icdf_binary( psRangeDec, prob ) );
+            }
+#else
             for( j = 0; j < SHELL_CODEC_FRAME_LENGTH; j++ ) {
                 if( q_ptr[ j ] > 0 ) {
-                    /* attach sign */
-#if 0
-                    /* conditional implementation */
-                    if( ec_dec_icdf( psRangeDec, icdf, 8 ) == 0 ) {
-                        q_ptr[ j ] = -q_ptr[ j ];
-                    }
-#else
-                    /* implementation with shift, subtraction, multiplication */
-                    q_ptr[ j ] *= silk_dec_map( ec_dec_icdf( psRangeDec, icdf, 8 ) );
-#endif
+                    q_ptr[ j ] *= silk_dec_map( ec_dec_icdf_binary( psRangeDec, prob ) );
                 }
             }
+#endif
         }
         q_ptr += SHELL_CODEC_FRAME_LENGTH;
     }

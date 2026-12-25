@@ -174,6 +174,20 @@ int ec_dec_bit_logp(ec_dec *_this,unsigned _logp){
   return ret;
 }
 
+/*The second iCDF entry is zero. One comparison selects both the symbol
+   and its interval. Truncate the range before multiplying, even for 128.*/
+int ec_dec_icdf_binary(ec_dec *_this,unsigned _icdf0){
+  opus_uint32 r=_this->rng;
+  opus_uint32 d=_this->val;
+  opus_uint32 split=IMUL32(r>>8,_icdf0);
+  int ret=d<split;
+  /* Only symbol zero has a nonzero lower bound. */
+  _this->val=d-(split&((opus_uint32)ret-1U));
+  _this->rng=ret?split:r-split;
+  ec_dec_normalize(_this);
+  return ret;
+}
+
 int ec_dec_icdf(ec_dec *_this,const unsigned char *_icdf,unsigned _ftb){
   opus_uint32 r;
   opus_uint32 d;

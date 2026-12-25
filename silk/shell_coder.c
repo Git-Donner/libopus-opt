@@ -57,23 +57,6 @@ static OPUS_INLINE void encode_split(
     }
 }
 
-static OPUS_INLINE void decode_split(
-    opus_int16                  *p_child1,      /* O    pulse amplitude of first child subframe     */
-    opus_int16                  *p_child2,      /* O    pulse amplitude of second child subframe    */
-    ec_dec                      *psRangeDec,    /* I/O  Compressor data structure                   */
-    const opus_int              p,              /* I    pulse amplitude of current subframe         */
-    const opus_uint8            *shell_table    /* I    table of shell cdfs                         */
-)
-{
-    if( p > 0 ) {
-        p_child1[ 0 ] = ec_dec_icdf( psRangeDec, &shell_table[ silk_shell_code_table_offsets[ p ] ], 8 );
-        p_child2[ 0 ] = p - p_child1[ 0 ];
-    } else {
-        p_child1[ 0 ] = 0;
-        p_child2[ 0 ] = 0;
-    }
-}
-
 /* Shell encoder, operates on one shell code frame of 16 pulses */
 void silk_shell_encoder(
     ec_enc                      *psRangeEnc,                    /* I/O  compressor data structure                   */
@@ -115,6 +98,56 @@ void silk_shell_encoder(
 }
 
 
+/* An empty subtree consumes no range symbols. A subtree with one pulse
+   consumes one binary symbol per level, from the root to the occupied
+   leaf. A decoded 1 places the pulse in the left half of that level. */
+static OPUS_INLINE void decode_sparse( opus_int16 *out, ec_dec *dec, int p, int width )
+{
+    int pos = width - 1;
+    silk_memset( out, 0, width * sizeof( *out ) );
+    if( p == 0 ) return;
+    /* For p == 1, silk_shell_code_table_offsets[ 1 ] is zero. */
+    if( width == 16 ) pos -= 8 * ec_dec_icdf_binary( dec, silk_shell_code_table3[ 0 ] );
+    if( width >= 8 )  pos -= 4 * ec_dec_icdf_binary( dec, silk_shell_code_table2[ 0 ] );
+    pos -= 2 * ec_dec_icdf_binary( dec, silk_shell_code_table1[ 0 ] );
+    pos -= ec_dec_icdf_binary( dec, silk_shell_code_table0[ 0 ] );
+    out[ pos ] = 1;
+}
+
+static OPUS_INLINE void decode_pair( opus_int16 *out, ec_dec *dec, int p )
+{
+    int left = 0;
+    if( p == 1 ) {
+        left = ec_dec_icdf_binary( dec, silk_shell_code_table0[ 0 ] );
+    } else if( p > 1 ) {
+        left = ec_dec_icdf( dec, silk_shell_code_table0 + silk_shell_code_table_offsets[ p ], 8 );
+    }
+    out[ 0 ] = (opus_int16)left;
+    out[ 1 ] = (opus_int16)( p - left );
+}
+
+static OPUS_INLINE void decode_four( opus_int16 *out, ec_dec *dec, int p )
+{
+    if( p <= 1 ) {
+        decode_sparse( out, dec, p, 4 );
+    } else {
+        int left = ec_dec_icdf( dec, silk_shell_code_table1 + silk_shell_code_table_offsets[ p ], 8 );
+        decode_pair( out,     dec, left );
+        decode_pair( out + 2, dec, p - left );
+    }
+}
+
+static OPUS_INLINE void decode_eight( opus_int16 *out, ec_dec *dec, int p )
+{
+    if( p <= 1 ) {
+        decode_sparse( out, dec, p, 8 );
+    } else {
+        int left = ec_dec_icdf( dec, silk_shell_code_table2 + silk_shell_code_table_offsets[ p ], 8 );
+        decode_four( out,     dec, left );
+        decode_four( out + 4, dec, p - left );
+    }
+}
+
 /* Shell decoder, operates on one shell code frame of 16 pulses */
 void silk_shell_decoder(
     opus_int16                  *pulses0,                       /* O    data: nonnegative pulse amplitudes          */
@@ -122,30 +155,13 @@ void silk_shell_decoder(
     const opus_int              pulses4                         /* I    number of pulses per pulse-subframe         */
 )
 {
-    opus_int16 pulses3[ 2 ], pulses2[ 4 ], pulses1[ 8 ];
-
-    /* this function operates on one shell code frame of 16 pulses */
     silk_assert( SHELL_CODEC_FRAME_LENGTH == 16 );
-
-    decode_split( &pulses3[  0 ], &pulses3[  1 ], psRangeDec, pulses4,      silk_shell_code_table3 );
-
-    decode_split( &pulses2[  0 ], &pulses2[  1 ], psRangeDec, pulses3[ 0 ], silk_shell_code_table2 );
-
-    decode_split( &pulses1[  0 ], &pulses1[  1 ], psRangeDec, pulses2[ 0 ], silk_shell_code_table1 );
-    decode_split( &pulses0[  0 ], &pulses0[  1 ], psRangeDec, pulses1[ 0 ], silk_shell_code_table0 );
-    decode_split( &pulses0[  2 ], &pulses0[  3 ], psRangeDec, pulses1[ 1 ], silk_shell_code_table0 );
-
-    decode_split( &pulses1[  2 ], &pulses1[  3 ], psRangeDec, pulses2[ 1 ], silk_shell_code_table1 );
-    decode_split( &pulses0[  4 ], &pulses0[  5 ], psRangeDec, pulses1[ 2 ], silk_shell_code_table0 );
-    decode_split( &pulses0[  6 ], &pulses0[  7 ], psRangeDec, pulses1[ 3 ], silk_shell_code_table0 );
-
-    decode_split( &pulses2[  2 ], &pulses2[  3 ], psRangeDec, pulses3[ 1 ], silk_shell_code_table2 );
-
-    decode_split( &pulses1[  4 ], &pulses1[  5 ], psRangeDec, pulses2[ 2 ], silk_shell_code_table1 );
-    decode_split( &pulses0[  8 ], &pulses0[  9 ], psRangeDec, pulses1[ 4 ], silk_shell_code_table0 );
-    decode_split( &pulses0[ 10 ], &pulses0[ 11 ], psRangeDec, pulses1[ 5 ], silk_shell_code_table0 );
-
-    decode_split( &pulses1[  6 ], &pulses1[  7 ], psRangeDec, pulses2[ 3 ], silk_shell_code_table1 );
-    decode_split( &pulses0[ 12 ], &pulses0[ 13 ], psRangeDec, pulses1[ 6 ], silk_shell_code_table0 );
-    decode_split( &pulses0[ 14 ], &pulses0[ 15 ], psRangeDec, pulses1[ 7 ], silk_shell_code_table0 );
+    if( pulses4 <= 1 ) {
+        decode_sparse( pulses0, psRangeDec, pulses4, 16 );
+    } else {
+        /* Keep the depth-first order of the bitstream, left subtree first. */
+        int left = ec_dec_icdf( psRangeDec, silk_shell_code_table3 + silk_shell_code_table_offsets[ pulses4 ], 8 );
+        decode_eight( pulses0,     psRangeDec, left );
+        decode_eight( pulses0 + 8, psRangeDec, pulses4 - left );
+    }
 }

@@ -81,6 +81,9 @@ int ec_dec_bit_logp(ec_dec *_this,unsigned _logp);
   Return: The decoded symbol s.*/
 int ec_dec_icdf(ec_dec *_this,const unsigned char *_icdf,unsigned _ftb);
 
+/*Equivalent to ec_dec_icdf(_this,{_icdf0,0},8) for a two-symbol alphabet.*/
+int ec_dec_icdf_binary(ec_dec *_this,unsigned _icdf0);
+
 /*Decodes a symbol given an "inverse" CDF table.
   No call to ec_dec_update() is necessary after this call.
   _icdf: The "inverse" CDF, such that symbol s falls in the range

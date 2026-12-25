@@ -43,7 +43,9 @@ void silk_decode_pulses(
 )
 {
     opus_int   i, j, k, iter, abs_q, nLS, RateLevelIndex;
-    opus_int   sum_pulses[ MAX_NB_SHELL_BLOCKS ], nLshifts[ MAX_NB_SHELL_BLOCKS ];
+    opus_int   sum_pulses[ MAX_NB_SHELL_BLOCKS ];
+    opus_uint8 lsb_blocks[ MAX_NB_SHELL_BLOCKS ], nLshifts[ MAX_NB_SHELL_BLOCKS ];
+    opus_int   lsb_count = 0;
     opus_int16 *pulses_ptr;
     const opus_uint8 *cdf_ptr;
 
@@ -65,15 +67,20 @@ void silk_decode_pulses(
     /***************************************************/
     cdf_ptr = silk_pulses_per_block_iCDF[ RateLevelIndex ];
     for( i = 0; i < iter; i++ ) {
-        nLshifts[ i ] = 0;
         sum_pulses[ i ] = ec_dec_icdf( psRangeDec, cdf_ptr, 8 );
 
-        /* LSB indication */
-        while( sum_pulses[ i ] == SILK_MAX_PULSES + 1 ) {
-            nLshifts[ i ]++;
-            /* When we've already got 10 LSBs, we shift the table to not allow (SILK_MAX_PULSES + 1) */
-            sum_pulses[ i ] = ec_dec_icdf( psRangeDec,
-                    silk_pulses_per_block_iCDF[ N_RATE_LEVELS - 1] + ( nLshifts[ i ] == 10 ), 8 );
+        /* Keep the rare LSB blocks in bitstream order. Their extra bits
+           follow all shell symbols, so they cannot be read here. */
+        if( sum_pulses[ i ] == SILK_MAX_PULSES + 1 ) {
+            nLS = 0;
+            do {
+                nLS++;
+                /* Exclude the escape symbol at the tenth shift. */
+                sum_pulses[ i ] = ec_dec_icdf( psRangeDec,
+                        silk_pulses_per_block_iCDF[ N_RATE_LEVELS - 1 ] + ( nLS == 10 ), 8 );
+            } while( sum_pulses[ i ] == SILK_MAX_PULSES + 1 );
+            lsb_blocks[ lsb_count ] = (opus_uint8)i;
+            nLshifts[ lsb_count++ ] = (opus_uint8)nLS;
         }
     }
 
@@ -91,21 +98,20 @@ void silk_decode_pulses(
     /***************************************************/
     /* LSB Decoding                                    */
     /***************************************************/
-    for( i = 0; i < iter; i++ ) {
-        if( nLshifts[ i ] > 0 ) {
-            nLS = nLshifts[ i ];
-            pulses_ptr = &pulses[ silk_SMULBB( i, SHELL_CODEC_FRAME_LENGTH ) ];
-            for( k = 0; k < SHELL_CODEC_FRAME_LENGTH; k++ ) {
-                abs_q = pulses_ptr[ k ];
-                for( j = 0; j < nLS; j++ ) {
-                    abs_q = silk_LSHIFT( abs_q, 1 );
-                    abs_q += ec_dec_icdf( psRangeDec, silk_lsb_iCDF, 8 );
-                }
-                pulses_ptr[ k ] = abs_q;
+    for( i = 0; i < lsb_count; i++ ) {
+        const opus_int block = lsb_blocks[ i ];
+        nLS = nLshifts[ i ];
+        pulses_ptr = &pulses[ block * SHELL_CODEC_FRAME_LENGTH ];
+        for( k = 0; k < SHELL_CODEC_FRAME_LENGTH; k++ ) {
+            abs_q = pulses_ptr[ k ];
+            for( j = 0; j < nLS; j++ ) {
+                abs_q = silk_LSHIFT( abs_q, 1 );
+                abs_q += ec_dec_icdf_binary( psRangeDec, silk_lsb_iCDF[ 0 ] );
             }
-            /* Mark the number of pulses non-zero for sign decoding. */
-            sum_pulses[ i ] |= nLS << 5;
+            pulses_ptr[ k ] = abs_q;
         }
+        /* Mark the number of pulses non-zero for sign decoding. */
+        sum_pulses[ block ] |= nLS << 5;
     }
 
     /****************************************/
