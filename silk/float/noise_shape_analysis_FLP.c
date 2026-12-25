@@ -32,6 +32,161 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "main_FLP.h"
 #include "tuning_parameters.h"
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(OPUS_ARM_MAY_HAVE_NEON_INTR)
+# define SILK_BATCH_WARPED_FLP
+# include <arm_neon.h>
+# if defined(__ARM_FEATURE_SVE)
+#  include <arm_sve.h>
+# endif
+
+/* Each lane is an independent analysis window. Reuse the window coefficients
+   across subframes, keeping the windowed samples in float before widening.
+   Each four-sample block visits every allpass stage once. At stage i, t0..t3
+   are consecutive samples of that stage. Its next-stage output for sample r
+   depends on its input and the preceding sample of both stages. Keep these
+   dependencies and the correlation additions in their original time order. */
+static void silk_warped_pair_neon(
+    silk_float corr[][ MAX_SHAPE_LPC_ORDER + 1 ],
+    const silk_float *x, const silk_float *window, int stride, int length,
+    int order, silk_float warping )
+{
+    float64x2_t state[ MAX_SHAPE_LPC_ORDER + 1 ];
+    float64x2_t sums[ MAX_SHAPE_LPC_ORDER + 1 ];
+    const float64x2_t w = vdupq_n_f64( warping );
+    int n, i;
+
+    for( i = 0; i <= order; i++ ) {
+        state[ i ] = sums[ i ] = vdupq_n_f64( 0 );
+    }
+    for( n = 0; n < length; n += 4 ) {
+        const float32x4_t weights = vld1q_f32( window + n );
+        const float32x4_t a = vmulq_f32( vld1q_f32( x + n ), weights );
+        const float32x4_t b = vmulq_f32( vld1q_f32( x + stride + n ), weights );
+        const float32x4_t lo = vzip1q_f32( a, b );
+        const float32x4_t hi = vzip2q_f32( a, b );
+        const float64x2_t x0 = vcvt_f64_f32( vget_low_f32( lo ) );
+        const float64x2_t x1 = vcvt_high_f64_f32( lo );
+        const float64x2_t x2 = vcvt_f64_f32( vget_low_f32( hi ) );
+        const float64x2_t x3 = vcvt_high_f64_f32( hi );
+        float64x2_t t0 = x0, t1 = x1, t2 = x2, t3 = x3;
+        float64x2_t prev = state[ 0 ];
+
+        for( i = 0; ; i++ ) {
+            float64x2_t next, u0, u1, u2, u3;
+            float64x2_t sum = vfmaq_f64( sums[ i ], x0, t0 );
+            sum = vfmaq_f64( sum, x1, t1 );
+            sum = vfmaq_f64( sum, x2, t2 );
+            sums[ i ] = vfmaq_f64( sum, x3, t3 );
+            state[ i ] = t3;
+            if( i == order ) break;
+
+            next = state[ i + 1 ];
+            u0 = vfmsq_f64( vfmaq_f64( prev, w, next ), w, t0 );
+            u1 = vfmsq_f64( vfmaq_f64( t0,   w, u0   ), w, t1 );
+            u2 = vfmsq_f64( vfmaq_f64( t1,   w, u1   ), w, t2 );
+            u3 = vfmsq_f64( vfmaq_f64( t2,   w, u2   ), w, t3 );
+            prev = next;
+            t0 = u0;
+            t1 = u1;
+            t2 = u2;
+            t3 = u3;
+        }
+    }
+    for( i = 0; i <= order; i++ ) {
+        const float32x2_t pair = vcvt_f32_f64( sums[ i ] );
+        corr[ 0 ][ i ] = vget_lane_f32( pair, 0 );
+        corr[ 1 ][ i ] = vget_lane_f32( pair, 1 );
+    }
+}
+
+# if defined(__ARM_FEATURE_SVE)
+static OPUS_INLINE svfloat64_t silk_windowed_four_sve(
+    const silk_float *x, silk_float weight, svuint32_t offsets,
+    svbool_t pg32, svbool_t pg64 )
+{
+    svfloat32_t samples = svld1_gather_u32index_f32( pg32, x, offsets );
+    samples = svmul_n_f32_x( pg32, samples, weight );
+    /* Widening FCVT consumes even-numbered FP32 lanes. */
+    return svcvt_f64_f32_x( pg64, svzip1_f32( samples, samples ) );
+}
+
+static void silk_warped_four_sve(
+    silk_float corr[][ MAX_SHAPE_LPC_ORDER + 1 ],
+    const silk_float *x, const silk_float *window, int stride, int length,
+    int order, silk_float warping )
+{
+    double state[ MAX_SHAPE_LPC_ORDER + 1 ][ 4 ] = { { 0 } };
+    double sums[ MAX_SHAPE_LPC_ORDER + 1 ][ 4 ] = { { 0 } };
+    const svbool_t pg32 = svwhilelt_b32_s32( 0, 4 );
+    const svbool_t pg = svwhilelt_b64_s32( 0, 4 );
+    const svuint32_t offsets = svindex_u32( 0, (opus_uint32)stride );
+    const svfloat64_t w = svdup_n_f64( warping );
+    int n, i, k;
+
+    for( n = 0; n < length; n += 4 ) {
+        const svfloat64_t x0 = silk_windowed_four_sve( x + n,     window[ n ],     offsets, pg32, pg );
+        const svfloat64_t x1 = silk_windowed_four_sve( x + n + 1, window[ n + 1 ], offsets, pg32, pg );
+        const svfloat64_t x2 = silk_windowed_four_sve( x + n + 2, window[ n + 2 ], offsets, pg32, pg );
+        const svfloat64_t x3 = silk_windowed_four_sve( x + n + 3, window[ n + 3 ], offsets, pg32, pg );
+        svfloat64_t t0 = x0, t1 = x1, t2 = x2, t3 = x3;
+        svfloat64_t prev = svld1_f64( pg, state[ 0 ] );
+
+        for( i = 0; ; i++ ) {
+            svfloat64_t next, u0, u1, u2, u3;
+            svfloat64_t sum = svmla_f64_x( pg, svld1_f64( pg, sums[ i ] ), x0, t0 );
+            sum = svmla_f64_x( pg, sum, x1, t1 );
+            sum = svmla_f64_x( pg, sum, x2, t2 );
+            svst1_f64( pg, sums[ i ], svmla_f64_x( pg, sum, x3, t3 ) );
+            svst1_f64( pg, state[ i ], t3 );
+            if( i == order ) break;
+
+            next = svld1_f64( pg, state[ i + 1 ] );
+            u0 = svmls_f64_x( pg, svmla_f64_x( pg, prev, w, next ), w, t0 );
+            u1 = svmls_f64_x( pg, svmla_f64_x( pg, t0,   w, u0   ), w, t1 );
+            u2 = svmls_f64_x( pg, svmla_f64_x( pg, t1,   w, u1   ), w, t2 );
+            u3 = svmls_f64_x( pg, svmla_f64_x( pg, t2,   w, u2   ), w, t3 );
+            prev = next;
+            t0 = u0;
+            t1 = u1;
+            t2 = u2;
+            t3 = u3;
+        }
+    }
+    for( k = 0; k < 4; k++ ) {
+        for( i = 0; i <= order; i++ ) {
+            corr[ k ][ i ] = (silk_float)sums[ i ][ k ];
+        }
+    }
+}
+# endif
+
+static void silk_warped_batch_FLP(
+    silk_float corr[][ MAX_SHAPE_LPC_ORDER + 1 ],
+    const silk_float *x, silk_float *window, const silk_encoder_state *enc,
+    silk_float warping )
+{
+    const int length = enc->shapeWinLength;
+    const int slope = ( length - 3 * enc->fs_kHz ) / 2;
+    int i;
+
+    /* The sine recurrence is shared by every window in this frame. */
+    for( i = 0; i < length; i++ ) window[ i ] = 1.0f;
+    silk_apply_sine_window_FLP( window, window, 1, slope );
+    silk_apply_sine_window_FLP( window + length - slope, window + length - slope, 2, slope );
+
+# if defined(__ARM_FEATURE_SVE)
+    if( enc->nb_subfr == 4 && svcntd() >= 4 ) {
+        silk_warped_four_sve( corr, x, window, enc->subfr_length, length, enc->shapingLPCOrder, warping );
+        return;
+    }
+# endif
+    for( i = 0; i < enc->nb_subfr; i += 2 ) {
+        silk_warped_pair_neon( corr + i, x + i * enc->subfr_length, window,
+            enc->subfr_length, length, enc->shapingLPCOrder, warping );
+    }
+}
+#endif
+
 /* Compute gain to make warped filter coefficients have a zero mean log frequency response on a   */
 /* non-warped frequency scale. (So that it can be implemented with a minimum-phase monic filter.) */
 /* Note: A monic filter is one with the first coefficient equal to 1.0. In Silk we omit the first */
@@ -157,7 +312,14 @@ void silk_noise_shape_analysis_FLP(
     silk_float   nrg, log_energy, log_energy_prev, energy_variation;
     silk_float   BWExp, gain_mult, gain_add, strength, b, warping;
     silk_float   x_windowed[ SHAPE_LPC_WIN_MAX ];
-    silk_float   auto_corr[ MAX_SHAPE_LPC_ORDER + 1 ];
+    silk_float   single_corr[ MAX_SHAPE_LPC_ORDER + 1 ];
+    silk_float   *auto_corr = single_corr;
+#ifdef SILK_BATCH_WARPED_FLP
+    silk_float   batch_corr[ MAX_NB_SUBFR ][ MAX_SHAPE_LPC_ORDER + 1 ];
+    const int batch = psEnc->sCmn.warping_Q16 > 0 &&
+        ( psEnc->sCmn.nb_subfr == 2 || psEnc->sCmn.nb_subfr == 4 ) &&
+        ( psEnc->sCmn.shapeWinLength & 3 ) == 0;
+#endif
     silk_float   rc[ MAX_SHAPE_LPC_ORDER + 1 ];
     const silk_float *x_ptr, *pitch_res_ptr;
 
@@ -234,28 +396,40 @@ void silk_noise_shape_analysis_FLP(
     /********************************************/
     /* Compute noise shaping AR coefs and gains */
     /********************************************/
+#ifdef SILK_BATCH_WARPED_FLP
+    if( batch ) {
+        silk_warped_batch_FLP( batch_corr, x_ptr, x_windowed, &psEnc->sCmn, warping );
+    }
+#endif
     for( k = 0; k < psEnc->sCmn.nb_subfr; k++ ) {
-        /* Apply window: sine slope followed by flat part followed by cosine slope */
-        opus_int shift, slope_part, flat_part;
-        flat_part = psEnc->sCmn.fs_kHz * 3;
-        slope_part = ( psEnc->sCmn.shapeWinLength - flat_part ) / 2;
+#ifdef SILK_BATCH_WARPED_FLP
+        if( batch ) {
+            auto_corr = batch_corr[ k ];
+        } else
+#endif
+        {
+            /* Apply window: sine slope followed by flat part followed by cosine slope */
+            opus_int shift, slope_part, flat_part;
+            flat_part = psEnc->sCmn.fs_kHz * 3;
+            slope_part = ( psEnc->sCmn.shapeWinLength - flat_part ) / 2;
 
-        silk_apply_sine_window_FLP( x_windowed, x_ptr, 1, slope_part );
-        shift = slope_part;
-        silk_memcpy( x_windowed + shift, x_ptr + shift, flat_part * sizeof(silk_float) );
-        shift += flat_part;
-        silk_apply_sine_window_FLP( x_windowed + shift, x_ptr + shift, 2, slope_part );
+            silk_apply_sine_window_FLP( x_windowed, x_ptr, 1, slope_part );
+            shift = slope_part;
+            silk_memcpy( x_windowed + shift, x_ptr + shift, flat_part * sizeof(silk_float) );
+            shift += flat_part;
+            silk_apply_sine_window_FLP( x_windowed + shift, x_ptr + shift, 2, slope_part );
 
-        /* Update pointer: next LPC analysis block */
-        x_ptr += psEnc->sCmn.subfr_length;
+            /* Update pointer: next LPC analysis block */
+            x_ptr += psEnc->sCmn.subfr_length;
 
-        if( psEnc->sCmn.warping_Q16 > 0 ) {
-            /* Calculate warped auto correlation */
-            silk_warped_autocorrelation_FLP( auto_corr, x_windowed, warping,
-                psEnc->sCmn.shapeWinLength, psEnc->sCmn.shapingLPCOrder );
-        } else {
-            /* Calculate regular auto correlation */
-            silk_autocorrelation_FLP( auto_corr, x_windowed, psEnc->sCmn.shapeWinLength, psEnc->sCmn.shapingLPCOrder + 1, psEnc->sCmn.arch );
+            if( psEnc->sCmn.warping_Q16 > 0 ) {
+                /* Calculate warped auto correlation */
+                silk_warped_autocorrelation_FLP( auto_corr, x_windowed, warping,
+                    psEnc->sCmn.shapeWinLength, psEnc->sCmn.shapingLPCOrder );
+            } else {
+                /* Calculate regular auto correlation */
+                silk_autocorrelation_FLP( auto_corr, x_windowed, psEnc->sCmn.shapeWinLength, psEnc->sCmn.shapingLPCOrder + 1, psEnc->sCmn.arch );
+            }
         }
 
         /* Add white noise, as a fraction of energy */
