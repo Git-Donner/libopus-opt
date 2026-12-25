@@ -31,6 +31,11 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "SigProc_FLP.h"
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(OPUS_ARM_MAY_HAVE_NEON_INTR)
+# include <arm_neon.h>
+# define SILK_DOT_NEON
+#endif
+
 /* inner product of two silk_float arrays, with result as double */
 double silk_inner_product_FLP_c(
     const silk_float    *data1,
@@ -41,14 +46,51 @@ double silk_inner_product_FLP_c(
     opus_int i;
     double   result;
 
-    /* 4x unrolled loop */
     result = 0.0;
+#ifdef SILK_DOT_NEON
+    i = 0;
+    if( dataSize >= 4 ) {
+        /* Split each AVX2-style four-double accumulator into two NEON
+           registers. FCVTL and FCVTL2 widen both halves without shuffles. */
+        float64x2_t s01 = vdupq_n_f64( 0.0 ), s23 = s01, s45 = s01, s67 = s01;
+        const silk_float *end8 = data1 + ( dataSize & ~7 );
+
+        while( data1 != end8 ) {
+            const float32x4_t a0 = vld1q_f32( data1 );
+            const float32x4_t b0 = vld1q_f32( data2 );
+            const float32x4_t a4 = vld1q_f32( data1 + 4 );
+            const float32x4_t b4 = vld1q_f32( data2 + 4 );
+            s01 = vfmaq_f64( s01, vcvt_f64_f32( vget_low_f32( a0 ) ), vcvt_f64_f32( vget_low_f32( b0 ) ) );
+            s23 = vfmaq_f64( s23, vcvt_high_f64_f32( a0 ), vcvt_high_f64_f32( b0 ) );
+            s45 = vfmaq_f64( s45, vcvt_f64_f32( vget_low_f32( a4 ) ), vcvt_f64_f32( vget_low_f32( b4 ) ) );
+            s67 = vfmaq_f64( s67, vcvt_high_f64_f32( a4 ), vcvt_high_f64_f32( b4 ) );
+            data1 += 8;
+            data2 += 8;
+        }
+
+        /* The pointers now address the last zero to seven samples. */
+        dataSize &= 7;
+        if( dataSize >= 4 ) {
+            const float32x4_t a0 = vld1q_f32( data1 );
+            const float32x4_t b0 = vld1q_f32( data2 );
+            s01 = vfmaq_f64( s01, vcvt_f64_f32( vget_low_f32( a0 ) ), vcvt_f64_f32( vget_low_f32( b0 ) ) );
+            s23 = vfmaq_f64( s23, vcvt_high_f64_f32( a0 ), vcvt_high_f64_f32( b0 ) );
+            i = 4;
+        }
+        /* Match the AVX2 reduction order before the scalar tail. */
+        s01 = vaddq_f64( s01, s45 );
+        s23 = vaddq_f64( s23, s67 );
+        result = vaddvq_f64( vaddq_f64( s01, s23 ) );
+    }
+#else
+    /* 4x unrolled loop */
     for( i = 0; i < dataSize - 3; i += 4 ) {
         result += data1[ i + 0 ] * (double)data2[ i + 0 ] +
                   data1[ i + 1 ] * (double)data2[ i + 1 ] +
                   data1[ i + 2 ] * (double)data2[ i + 2 ] +
                   data1[ i + 3 ] * (double)data2[ i + 3 ];
     }
+#endif
 
     /* add any remaining products */
     for( ; i < dataSize; i++ ) {
