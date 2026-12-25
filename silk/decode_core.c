@@ -32,6 +32,102 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "main.h"
 #include "stack_alloc.h"
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(OPUS_ARM_MAY_HAVE_NEON_INTR) && !defined(FIXED_DEBUG)
+# define SILK_LPC_SYNTHESIS_NEON
+# include <arm_neon.h>
+
+/* Four consecutive predictions, one per lane. A historical sample that
+   uses tap j for the first prediction uses taps j+1, j+2 and j+3 for the
+   others. Taps past the end of the filter are zero. With coefficients
+   scaled by 2^15, each SQDMULH truncates exactly as silk_SMLAWB does. */
+static OPUS_INLINE int32x4_t silk_lpc_history_neon(
+    int32x4_t hist, int32x4_t coef, int32x4_t next )
+{
+    const int32x4_t p0 = vqdmulhq_laneq_s32( vextq_s32( coef, next, 3 ), hist, 0 );
+    const int32x4_t p1 = vqdmulhq_laneq_s32( vextq_s32( coef, next, 2 ), hist, 1 );
+    const int32x4_t p2 = vqdmulhq_laneq_s32( vextq_s32( coef, next, 1 ), hist, 2 );
+    const int32x4_t p3 = vqdmulhq_laneq_s32( coef, hist, 3 );
+    return vaddq_s32( vaddq_s32( p0, p1 ), vaddq_s32( p2, p3 ) );
+}
+
+static OPUS_INLINE int32x4_t silk_lpc_add_residual_neon( int32x4_t pred, int32x4_t res )
+{
+    /* silk_LSHIFT_SAT32 clamps BEFORE shifting. At the upper limit this
+       gives 0x7ffffff0, so clear the low four bits after saturating. */
+    return vqaddq_s32( vbicq_s32( vqshlq_n_s32( pred, 4 ), vdupq_n_s32( 15 ) ), res );
+}
+
+static OPUS_INLINE void silk_lpc_synthesis_neon(
+    opus_int32 *state, const opus_int32 *res_Q14, opus_int16 *out,
+    const opus_int16 *A_Q12, int order, int length, opus_int32 gain_Q10 )
+{
+    const int32x4_t zero = vdupq_n_s32( 0 );
+    const int32x4_t bias = vdupq_n_s32( order >> 1 );
+    const int32x4_t c0 = vshll_n_s16( vld1_s16( A_Q12 ), 15 );
+    const int32x4_t c1 = vshll_n_s16( vld1_s16( A_Q12 + 4 ), 15 );
+    /* Feedback coefficients: [0,a0,a1,a2], [0,0,a0,a1], [0,0,0,a0]. */
+    const int32x4_t f0 = vextq_s32( zero, c0, 3 );
+    const int32x4_t f1 = vextq_s32( zero, c0, 2 );
+    const int32x4_t f2 = vextq_s32( zero, c0, 1 );
+    int32x4_t c2, c3;
+    int32x4_t h0 = vld1q_s32( state );
+    int32x4_t h1 = vld1q_s32( state + 4 );
+    int32x4_t h2 = vld1q_s32( state + 8 );
+    int32x4_t h3 = vld1q_s32( state + 12 );
+    int i;
+
+    /* A SILK subframe is 5 ms at 8, 12 or 16 kHz (40, 60 or 80 samples). */
+    celt_assert( ( length & 3 ) == 0 );
+    celt_assert( order == 10 || order == 16 );
+    if( order == 16 ) {
+        c2 = vshll_n_s16( vld1_s16( A_Q12 + 8 ), 15 );
+        c3 = vshll_n_s16( vld1_s16( A_Q12 + 12 ), 15 );
+    } else {
+        c2 = vshll_n_s16( vext_s16( vld1_s16( A_Q12 + 6 ), vdup_n_s16( 0 ), 2 ), 15 );
+        c3 = zero;
+    }
+    for( i = 0; i < length; i += 4 ) {
+        const int32x4_t res = vld1q_s32( res_Q14 + i );
+        int32x4_t pred, y;
+        int32x2_t scaled;
+        if( order == 16 ) {
+            pred = vaddq_s32( silk_lpc_history_neon( h0, c3, zero ),
+                              silk_lpc_history_neon( h1, c2, c3 ) );
+        } else {
+            /* Only the two newest samples in h1 have nonzero taps. */
+            pred = vaddq_s32( vqdmulhq_laneq_s32( vextq_s32( c2, zero, 1 ), h1, 2 ),
+                              vqdmulhq_laneq_s32( c2, h1, 3 ) );
+        }
+        pred = vaddq_s32( pred, bias );
+        pred = vaddq_s32( pred, silk_lpc_history_neon( h2, c1, c2 ) );
+        pred = vaddq_s32( pred, silk_lpc_history_neon( h3, c0, c1 ) );
+
+        /* Lane 0 is complete. Feed each finished sample only into later
+           lanes, keeping the unscaled prediction separate from the output. */
+        y = silk_lpc_add_residual_neon( pred, res );
+        pred = vaddq_s32( pred, vqdmulhq_laneq_s32( f0, y, 0 ) );
+        y = silk_lpc_add_residual_neon( pred, res );
+        pred = vaddq_s32( pred, vqdmulhq_laneq_s32( f1, y, 1 ) );
+        y = silk_lpc_add_residual_neon( pred, res );
+        pred = vaddq_s32( pred, vqdmulhq_laneq_s32( f2, y, 2 ) );
+        y = silk_lpc_add_residual_neon( pred, res );
+
+        h0 = h1;
+        h1 = h2;
+        h2 = h3;
+        h3 = y;
+        /* Match silk_SMULWW's truncation before the final rounded shift. */
+        scaled = vshrn_n_s64( vmull_n_s32( vget_low_s32( y ), gain_Q10 ), 16 );
+        y = vshrn_high_n_s64( scaled, vmull_high_n_s32( y, gain_Q10 ), 16 );
+        vst1_s16( out + i, vqrshrn_n_s32( y, 8 ) );
+    }
+    vst1q_s32( state, h0 );
+    vst1q_s32( state + 4, h1 );
+    vst1q_s32( state + 8, h2 );
+    vst1q_s32( state + 12, h3 );
+}
+#endif
+
 /**********************************************************/
 /* Core decoder. Performs inverse NSQ operation LTP + LPC */
 /**********************************************************/
@@ -44,13 +140,19 @@ void silk_decode_core(
 )
 {
     opus_int   i, k, lag = 0, start_idx, sLTP_buf_idx, NLSF_interpolation_flag, signalType;
-    opus_int16 *A_Q12, *B_Q14, *pxq, A_Q12_tmp[ MAX_LPC_ORDER ];
+    opus_int16 *A_Q12, *B_Q14, *pxq;
     VARDECL( opus_int16, sLTP );
     VARDECL( opus_int32, sLTP_Q15 );
-    opus_int32 LTP_pred_Q13, LPC_pred_Q10, Gain_Q10, inv_gain_Q31, gain_adj_Q16, rand_seed, offset_Q10;
+    opus_int32 LTP_pred_Q13, Gain_Q10, inv_gain_Q31, gain_adj_Q16, rand_seed, offset_Q10;
     opus_int32 *pred_lag_ptr, *pexc_Q14, *pres_Q14;
     VARDECL( opus_int32, res_Q14 );
+#ifdef SILK_LPC_SYNTHESIS_NEON
+    opus_int32 sLPC_Q14[ MAX_LPC_ORDER ];
+#else
+    opus_int16 A_Q12_tmp[ MAX_LPC_ORDER ];
+    opus_int32 LPC_pred_Q10;
     VARDECL( opus_int32, sLPC_Q14 );
+#endif
     SAVE_STACK;
 
     silk_assert( psDec->prev_gain_Q16 != 0 );
@@ -58,12 +160,14 @@ void silk_decode_core(
     ALLOC( sLTP, psDec->ltp_mem_length, opus_int16 );
     ALLOC( sLTP_Q15, psDec->ltp_mem_length + psDec->frame_length, opus_int32 );
     ALLOC( res_Q14, psDec->subfr_length, opus_int32 );
+#ifndef SILK_LPC_SYNTHESIS_NEON
     /* Work around a clang bug (verified with clang 6.0 through clang 20.1.0) that causes the last
        memset to be flagged as an invalid read by valgrind (not caught by asan). */
 #if defined(__clang__) && defined(VAR_ARRAYS)
     ALLOC( sLPC_Q14, MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER, opus_int32 );
 #else
     ALLOC( sLPC_Q14, psDec->subfr_length + MAX_LPC_ORDER, opus_int32 );
+#endif
 #endif
 
     offset_Q10 = silk_Quantization_Offsets_Q10[ psDec->indices.signalType >> 1 ][ psDec->indices.quantOffsetType ];
@@ -104,8 +208,10 @@ void silk_decode_core(
         pres_Q14 = res_Q14;
         A_Q12 = psDecCtrl->PredCoef_Q12[ k >> 1 ];
 
+#ifndef SILK_LPC_SYNTHESIS_NEON
         /* Preload LPC coefficients to array on stack. Gives small performance gain */
         silk_memcpy( A_Q12_tmp, A_Q12, psDec->LPC_order * sizeof( opus_int16 ) );
+#endif
         B_Q14        = &psDecCtrl->LTPCoef_Q14[ k * LTP_ORDER ];
         signalType   = psDec->indices.signalType;
 
@@ -200,6 +306,10 @@ void silk_decode_core(
             pres_Q14 = pexc_Q14;
         }
 
+#ifdef SILK_LPC_SYNTHESIS_NEON
+        silk_lpc_synthesis_neon( sLPC_Q14, pres_Q14, pxq, A_Q12, psDec->LPC_order,
+            psDec->subfr_length, Gain_Q10 );
+#else
         for( i = 0; i < psDec->subfr_length; i++ ) {
             /* Short-term prediction */
             celt_assert( psDec->LPC_order == 10 || psDec->LPC_order == 16 );
@@ -233,6 +343,7 @@ void silk_decode_core(
 
         /* Update LPC filter state */
         silk_memcpy( sLPC_Q14, &sLPC_Q14[ psDec->subfr_length ], MAX_LPC_ORDER * sizeof( opus_int32 ) );
+#endif
         pexc_Q14 += psDec->subfr_length;
         pxq      += psDec->subfr_length;
     }
