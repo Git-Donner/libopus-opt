@@ -30,6 +30,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #endif
 
 #include <arm_neon.h>
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
+# include <arm_sve.h>
+#endif
 #ifdef OPUS_CHECK_ASM
 # include <string.h>
 #endif
@@ -54,17 +57,121 @@ typedef struct {
     opus_int32 Seed[      NEON_MAX_DEL_DEC_STATES ];
     opus_int32 SeedInit[  NEON_MAX_DEL_DEC_STATES ];
     opus_int32 RD_Q10[    NEON_MAX_DEL_DEC_STATES ];
+    /* Each delayed sample keeps its four original lanes. Only the lane
+       numbers follow a branch. One extra row permits an 8-byte load at
+       the last slot without reading beyond the array. */
+    opus_uint8 owner[ ( DECISION_DELAY + 1 ) * NEON_MAX_DEL_DEC_STATES ];
 } NSQ_del_decs_struct;
 
-typedef struct {
-    opus_int32 Q_Q10[        NEON_MAX_DEL_DEC_STATES ];
-    opus_int32 RD_Q10[       NEON_MAX_DEL_DEC_STATES ];
-    opus_int32 xq_Q14[       NEON_MAX_DEL_DEC_STATES ];
-    opus_int32 LF_AR_Q14[    NEON_MAX_DEL_DEC_STATES ];
-    opus_int32 Diff_Q14[     NEON_MAX_DEL_DEC_STATES ];
-    opus_int32 sLTP_shp_Q14[ NEON_MAX_DEL_DEC_STATES ];
-    opus_int32 LPC_exc_Q14[  NEON_MAX_DEL_DEC_STATES ];
-} NSQ_samples_struct;
+static OPUS_INLINE opus_int32 nsq_min4( int32x4_t v )
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return vminvq_s32( v );
+#else
+    int32x2_t pair = vmin_s32( vget_low_s32( v ), vget_high_s32( v ) );
+    return vget_lane_s32( vpmin_s32( pair, pair ), 0 );
+#endif
+}
+
+static OPUS_INLINE opus_int32 nsq_max4( int32x4_t v )
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return vmaxvq_s32( v );
+#else
+    int32x2_t pair = vmax_s32( vget_low_s32( v ), vget_high_s32( v ) );
+    return vget_lane_s32( vpmax_s32( pair, pair ), 0 );
+#endif
+}
+
+/* Strict comparisons in the scalar search retain the first tied lane.
+   The fourth lane, if inactive, is always last, even for INT_MIN/MAX. */
+static OPUS_INLINE int nsq_first_equal( int32x4_t values, opus_int32 value )
+{
+    const int32x4_t lanes = { 0, 1, 2, 3 };
+    uint32x4_t match = vceqq_s32( values, vdupq_n_s32( value ) );
+    return nsq_min4( vbslq_s32( match, lanes, vdupq_n_s32( 4 ) ) );
+}
+
+static OPUS_INLINE int nsq_winner( int32x4_t rd, uint32x4_t active )
+{
+    opus_int32 best = nsq_min4( vbslq_s32( active, rd, vdupq_n_s32( silk_int32_MAX ) ) );
+    return nsq_first_equal( rd, best );
+}
+
+static OPUS_INLINE uint8x16_t nsq_shuffle_bytes( uint8x16_t x, uint8x16_t order )
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return vqtbl1q_u8( x, order );
+#else
+    uint8x8x2_t table;
+    table.val[ 0 ] = vget_low_u8( x );
+    table.val[ 1 ] = vget_high_u8( x );
+    return vcombine_u8( vtbl2_u8( table, vget_low_u8( order ) ),
+                        vtbl2_u8( table, vget_high_u8( order ) ) );
+#endif
+}
+
+static OPUS_INLINE int32x4_t nsq_shuffle( int32x4_t x, uint8x16_t order )
+{
+    return vreinterpretq_s32_u8( nsq_shuffle_bytes( vreinterpretq_u8_s32( x ), order ) );
+}
+
+/* Expand four lane numbers into byte indices for TBL. */
+static OPUS_INLINE uint8x16_t nsq_owner_order( const opus_uint8 *owner )
+{
+    const uint8x16_t bytes = { 0,1,2,3, 0,1,2,3, 0,1,2,3, 0,1,2,3 };
+    const uint8x16_t repeat = { 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3 };
+    uint8x8_t row = vld1_u8( owner );
+    uint8x16_t indices = nsq_shuffle_bytes( vcombine_u8( row, row ), repeat );
+    return vmlaq_u8( bytes, indices, vdupq_n_u8( 4 ) );
+}
+
+/* Keep prediction and feedback histories in computational lane order.
+   SVE permutes several complete four-state rows at once (two at VL=256).
+   A partial final vector still consists entirely of complete rows. */
+static OPUS_INLINE void nsq_copy_path( NSQ_del_decs_struct *state, int i,
+    int dst, int src, uint8x16_t order )
+{
+    int j;
+    opus_int32 (*lpc)[NEON_MAX_DEL_DEC_STATES] = state->sLPC_Q14 + i + 1;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
+    const int rows = (int)svcntw() / NEON_MAX_DEL_DEC_STATES;
+    svuint32_t indices = svindex_u32( 0, 1 );
+    svbool_t replace = svcmpeq_n_u32( svptrue_b32(),
+        svand_n_u32_x( svptrue_b32(), indices, 3 ), (opus_uint32)dst );
+    svuint32_t from = svadd_n_u32_m( replace, indices, (opus_uint32)( src - dst ) );
+    (void)order;
+    for( j = 0; j < NSQ_LPC_BUF_LENGTH - 1; j += rows ) {
+        svbool_t pg = svwhilelt_b32_s32( 4 * j, 4 * ( NSQ_LPC_BUF_LENGTH - 1 ) );
+        svst1_s32( pg, lpc[ j ], svtbl_s32( svld1_s32( pg, lpc[ j ] ), from ) );
+    }
+    for( j = 0; j < MAX_SHAPE_LPC_ORDER; j += rows ) {
+        svbool_t pg = svwhilelt_b32_s32( 4 * j, 4 * MAX_SHAPE_LPC_ORDER );
+        svst1_s32( pg, state->sAR2_Q14[ j ],
+            svtbl_s32( svld1_s32( pg, state->sAR2_Q14[ j ] ), from ) );
+    }
+#else
+    for( j = 0; j < NSQ_LPC_BUF_LENGTH - 1; j++ ) {
+        vst1q_s32( lpc[ j ], nsq_shuffle( vld1q_s32( lpc[ j ] ), order ) );
+    }
+    for( j = 0; j < MAX_SHAPE_LPC_ORDER; j++ ) {
+        vst1q_s32( state->sAR2_Q14[ j ], nsq_shuffle( vld1q_s32( state->sAR2_Q14[ j ] ), order ) );
+    }
+#endif
+    /* Four bytes per slot replace five separate rows of 32-bit samples. */
+    {
+        const uint8x16_t bytes = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+        uint8x16_t mask = vceqq_u8( vandq_u8( bytes, vdupq_n_u8( 3 ) ), vdupq_n_u8( (opus_uint8)dst ) );
+        uint8x16_t map = vaddq_u8( bytes, vandq_u8( mask, vdupq_n_u8( (opus_uint8)( src - dst ) ) ) );
+        for( j = 0; j + 16 <= DECISION_DELAY * 4; j += 16 ) {
+            vst1q_u8( state->owner + j, nsq_shuffle_bytes( vld1q_u8( state->owner + j ), map ) );
+        }
+        for( ; j < DECISION_DELAY * 4; j += 4 ) {
+            state->owner[ j + dst ] = state->owner[ j + src ];
+        }
+    }
+    state->SeedInit[ dst ] = state->SeedInit[ src ];
+}
 
 static OPUS_INLINE void silk_nsq_del_dec_scale_states_neon(
     const silk_encoder_state *psEncC,               /* I    Encoder State                       */
@@ -131,26 +238,34 @@ static OPUS_INLINE void copy_winner_state_kernel(
 {
     int16x8_t t_s16x8;
     int32x4_t o0_s32x4, o1_s32x4;
+    const int lane0 = psDelDec->owner[ 4 * ( last_smple_idx - 0 ) + Winner_ind ];
+    const int lane1 = psDelDec->owner[ 4 * ( last_smple_idx - 1 ) + Winner_ind ];
+    const int lane2 = psDelDec->owner[ 4 * ( last_smple_idx - 2 ) + Winner_ind ];
+    const int lane3 = psDelDec->owner[ 4 * ( last_smple_idx - 3 ) + Winner_ind ];
+    const int lane4 = psDelDec->owner[ 4 * ( last_smple_idx - 4 ) + Winner_ind ];
+    const int lane5 = psDelDec->owner[ 4 * ( last_smple_idx - 5 ) + Winner_ind ];
+    const int lane6 = psDelDec->owner[ 4 * ( last_smple_idx - 6 ) + Winner_ind ];
+    const int lane7 = psDelDec->owner[ 4 * ( last_smple_idx - 7 ) + Winner_ind ];
 
-    t0_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 0 ][ Winner_ind ], t0_s32x4, 0 );
-    t0_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 1 ][ Winner_ind ], t0_s32x4, 1 );
-    t0_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 2 ][ Winner_ind ], t0_s32x4, 2 );
-    t0_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 3 ][ Winner_ind ], t0_s32x4, 3 );
-    t1_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 4 ][ Winner_ind ], t1_s32x4, 0 );
-    t1_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 5 ][ Winner_ind ], t1_s32x4, 1 );
-    t1_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 6 ][ Winner_ind ], t1_s32x4, 2 );
-    t1_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 7 ][ Winner_ind ], t1_s32x4, 3 );
+    t0_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 0 ][ lane0 ], t0_s32x4, 0 );
+    t0_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 1 ][ lane1 ], t0_s32x4, 1 );
+    t0_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 2 ][ lane2 ], t0_s32x4, 2 );
+    t0_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 3 ][ lane3 ], t0_s32x4, 3 );
+    t1_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 4 ][ lane4 ], t1_s32x4, 0 );
+    t1_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 5 ][ lane5 ], t1_s32x4, 1 );
+    t1_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 6 ][ lane6 ], t1_s32x4, 2 );
+    t1_s32x4 = vld1q_lane_s32( &psDelDec->Q_Q10[ last_smple_idx - 7 ][ lane7 ], t1_s32x4, 3 );
     t_s16x8 = vcombine_s16( vrshrn_n_s32( t0_s32x4, 10 ), vrshrn_n_s32( t1_s32x4, 10 ) );
     vst1_s8( &pulses[ offset ], vmovn_s16( t_s16x8 ) );
 
-    t0_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 0 ][ Winner_ind ], t0_s32x4, 0 );
-    t0_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 1 ][ Winner_ind ], t0_s32x4, 1 );
-    t0_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 2 ][ Winner_ind ], t0_s32x4, 2 );
-    t0_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 3 ][ Winner_ind ], t0_s32x4, 3 );
-    t1_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 4 ][ Winner_ind ], t1_s32x4, 0 );
-    t1_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 5 ][ Winner_ind ], t1_s32x4, 1 );
-    t1_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 6 ][ Winner_ind ], t1_s32x4, 2 );
-    t1_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 7 ][ Winner_ind ], t1_s32x4, 3 );
+    t0_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 0 ][ lane0 ], t0_s32x4, 0 );
+    t0_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 1 ][ lane1 ], t0_s32x4, 1 );
+    t0_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 2 ][ lane2 ], t0_s32x4, 2 );
+    t0_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 3 ][ lane3 ], t0_s32x4, 3 );
+    t1_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 4 ][ lane4 ], t1_s32x4, 0 );
+    t1_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 5 ][ lane5 ], t1_s32x4, 1 );
+    t1_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 6 ][ lane6 ], t1_s32x4, 2 );
+    t1_s32x4 = vld1q_lane_s32( &psDelDec->Xq_Q14[ last_smple_idx - 7 ][ lane7 ], t1_s32x4, 3 );
     o0_s32x4 = vqdmulhq_lane_s32( t0_s32x4, gain_lo_s32x2, 0 );
     o1_s32x4 = vqdmulhq_lane_s32( t1_s32x4, gain_lo_s32x2, 0 );
     o0_s32x4 = vmlaq_lane_s32( o0_s32x4, t0_s32x4, gain_hi_s32x2, 0 );
@@ -160,14 +275,14 @@ static OPUS_INLINE void copy_winner_state_kernel(
     vst1_s16( &pxq[ offset + 0 ], vqmovn_s32( o0_s32x4 ) );
     vst1_s16( &pxq[ offset + 4 ], vqmovn_s32( o1_s32x4 ) );
 
-    t0_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 0 ][ Winner_ind ], t0_s32x4, 0 );
-    t0_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 1 ][ Winner_ind ], t0_s32x4, 1 );
-    t0_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 2 ][ Winner_ind ], t0_s32x4, 2 );
-    t0_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 3 ][ Winner_ind ], t0_s32x4, 3 );
-    t1_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 4 ][ Winner_ind ], t1_s32x4, 0 );
-    t1_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 5 ][ Winner_ind ], t1_s32x4, 1 );
-    t1_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 6 ][ Winner_ind ], t1_s32x4, 2 );
-    t1_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 7 ][ Winner_ind ], t1_s32x4, 3 );
+    t0_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 0 ][ lane0 ], t0_s32x4, 0 );
+    t0_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 1 ][ lane1 ], t0_s32x4, 1 );
+    t0_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 2 ][ lane2 ], t0_s32x4, 2 );
+    t0_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 3 ][ lane3 ], t0_s32x4, 3 );
+    t1_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 4 ][ lane4 ], t1_s32x4, 0 );
+    t1_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 5 ][ lane5 ], t1_s32x4, 1 );
+    t1_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 6 ][ lane6 ], t1_s32x4, 2 );
+    t1_s32x4 = vld1q_lane_s32( &psDelDec->Shape_Q14[ last_smple_idx - 7 ][ lane7 ], t1_s32x4, 3 );
     vst1q_s32( &NSQ->sLTP_shp_Q14[ NSQ->sLTP_shp_buf_idx + offset + 0 ], t0_s32x4 );
     vst1q_s32( &NSQ->sLTP_shp_Q14[ NSQ->sLTP_shp_buf_idx + offset + 4 ], t1_s32x4 );
 }
@@ -199,9 +314,10 @@ static OPUS_INLINE void copy_winner_state(
         copy_winner_state_kernel( psDelDec, i - decisionDelay, last_smple_idx, Winner_ind, gain_lo_s32x2, gain_hi_s32x2, shift_s32x4, t0_s32x4, t1_s32x4, pulses, pxq, NSQ );
     }
     for( ; ( i < decisionDelay ) && ( last_smple_idx >= 0 ); i++, last_smple_idx-- ) {
-        pulses[ i - decisionDelay ] = (opus_int8)silk_RSHIFT_ROUND( psDelDec->Q_Q10[ last_smple_idx ][ Winner_ind ], 10 );
-        pxq[ i - decisionDelay ] = (opus_int16)silk_SAT16( silk_RSHIFT_ROUND( silk_SMULWW( psDelDec->Xq_Q14[ last_smple_idx ][ Winner_ind ], gain ), shift ) );
-        NSQ->sLTP_shp_Q14[ NSQ->sLTP_shp_buf_idx - decisionDelay + i ] = psDelDec->Shape_Q14[ last_smple_idx ][ Winner_ind ];
+        int lane = psDelDec->owner[ 4 * last_smple_idx + Winner_ind ];
+        pulses[ i - decisionDelay ] = (opus_int8)silk_RSHIFT_ROUND( psDelDec->Q_Q10[ last_smple_idx ][ lane ], 10 );
+        pxq[ i - decisionDelay ] = (opus_int16)silk_SAT16( silk_RSHIFT_ROUND( silk_SMULWW( psDelDec->Xq_Q14[ last_smple_idx ][ lane ], gain ), shift ) );
+        NSQ->sLTP_shp_Q14[ NSQ->sLTP_shp_buf_idx - decisionDelay + i ] = psDelDec->Shape_Q14[ last_smple_idx ][ lane ];
     }
 
     last_smple_idx += DECISION_DELAY;
@@ -209,9 +325,10 @@ static OPUS_INLINE void copy_winner_state(
         copy_winner_state_kernel( psDelDec, i - decisionDelay, last_smple_idx, Winner_ind, gain_lo_s32x2, gain_hi_s32x2, shift_s32x4, t0_s32x4, t1_s32x4, pulses, pxq, NSQ );
     }
     for( ; i < decisionDelay; i++, last_smple_idx-- ) {
-        pulses[ i - decisionDelay ] = (opus_int8)silk_RSHIFT_ROUND( psDelDec->Q_Q10[ last_smple_idx ][ Winner_ind ], 10 );
-        pxq[ i - decisionDelay ] = (opus_int16)silk_SAT16( silk_RSHIFT_ROUND( silk_SMULWW( psDelDec->Xq_Q14[ last_smple_idx ][ Winner_ind ], gain ), shift ) );
-        NSQ->sLTP_shp_Q14[ NSQ->sLTP_shp_buf_idx - decisionDelay + i ] = psDelDec->Shape_Q14[ last_smple_idx ][ Winner_ind ];
+        int lane = psDelDec->owner[ 4 * last_smple_idx + Winner_ind ];
+        pulses[ i - decisionDelay ] = (opus_int8)silk_RSHIFT_ROUND( psDelDec->Q_Q10[ last_smple_idx ][ lane ], 10 );
+        pxq[ i - decisionDelay ] = (opus_int16)silk_SAT16( silk_RSHIFT_ROUND( silk_SMULWW( psDelDec->Xq_Q14[ last_smple_idx ][ lane ], gain ), shift ) );
+        NSQ->sLTP_shp_Q14[ NSQ->sLTP_shp_buf_idx - decisionDelay + i ] = psDelDec->Shape_Q14[ last_smple_idx ][ lane ];
     }
 }
 
@@ -266,11 +383,13 @@ void silk_NSQ_del_dec_neon(
         VARDECL( opus_int16, sLTP );
         opus_int32          HarmShapeFIRPacked_Q14;
         opus_int            offset_Q10;
-        opus_int32          RDmin_Q10, Gain_Q10;
+        opus_int32          Gain_Q10;
         VARDECL( opus_int32, x_sc_Q10 );
         VARDECL( opus_int32, delayedGain_Q10 );
         VARDECL( NSQ_del_decs_struct, psDelDec );
         int32x4_t           t_s32x4;
+        const int32x4_t lanes = { 0, 1, 2, 3 };
+        const uint32x4_t active = vcltq_s32( lanes, vdupq_n_s32( psEncC->nStatesDelayedDecision ) );
         SAVE_STACK;
 
         /* Set unvoiced lag to the previous one, overwrite later for voiced */
@@ -281,9 +400,7 @@ void silk_NSQ_del_dec_neon(
         /* Initialize delayed decision states */
         ALLOC( psDelDec, 1, NSQ_del_decs_struct );
         OPUS_CLEAR(psDelDec, 1);
-        /* Only RandState and RD_Q10 need to be initialized to 0. */
-        silk_memset( psDelDec->RandState, 0, sizeof( psDelDec->RandState ) );
-        vst1q_s32( psDelDec->RD_Q10, vdupq_n_s32( 0 ) );
+        /* Unwritten slots have zero random states, so initial owner zero is valid. */
 
         for( k = 0; k < psEncC->nStatesDelayedDecision; k++ ) {
             psDelDec->SeedInit[ k ] = psDelDec->Seed[ k ] = ( k + psIndices->Seed ) & 3;
@@ -351,19 +468,12 @@ void silk_NSQ_del_dec_neon(
                     if( k == 2 ) {
                         /* RESET DELAYED DECISIONS */
                         /* Find winner */
-                        int32x4_t RD_Q10_s32x4;
-                        RDmin_Q10 = psDelDec->RD_Q10[ 0 ];
-                        Winner_ind = 0;
-                        for( i = 1; i < psEncC->nStatesDelayedDecision; i++ ) {
-                            if( psDelDec->RD_Q10[ i ] < RDmin_Q10 ) {
-                                RDmin_Q10 = psDelDec->RD_Q10[ i ];
-                                Winner_ind = i;
-                            }
-                        }
-                        psDelDec->RD_Q10[ Winner_ind ] -= ( silk_int32_MAX >> 4 );
-                        RD_Q10_s32x4 = vld1q_s32( psDelDec->RD_Q10 );
-                        RD_Q10_s32x4 = vaddq_s32( RD_Q10_s32x4, vdupq_n_s32( silk_int32_MAX >> 4 ) );
-                        vst1q_s32( psDelDec->RD_Q10, RD_Q10_s32x4 );
+                        int32x4_t rd = vld1q_s32( psDelDec->RD_Q10 );
+                        int32x4_t penalty = vdupq_n_s32( silk_int32_MAX >> 4 );
+                        Winner_ind = nsq_winner( rd, active );
+                        penalty = vbicq_s32( penalty, vreinterpretq_s32_u32(
+                            vceqq_s32( lanes, vdupq_n_s32( Winner_ind ) ) ) );
+                        vst1q_s32( psDelDec->RD_Q10, vaddq_s32( rd, penalty ) );
 
                         /* Copy final part of signals from winner state to output and long-term filter states */
                         copy_winner_state( psDelDec, decisionDelay, smpl_buf_idx, Winner_ind, Gains_Q16[ 1 ], 14, pulses, pxq, NSQ );
@@ -397,14 +507,7 @@ void silk_NSQ_del_dec_neon(
         }
 
         /* Find winner */
-        RDmin_Q10 = psDelDec->RD_Q10[ 0 ];
-        Winner_ind = 0;
-        for( k = 1; k < psEncC->nStatesDelayedDecision; k++ ) {
-            if( psDelDec->RD_Q10[ k ] < RDmin_Q10 ) {
-                RDmin_Q10 = psDelDec->RD_Q10[ k ];
-                Winner_ind = k;
-            }
-        }
+        Winner_ind = nsq_winner( vld1q_s32( psDelDec->RD_Q10 ), active );
 
         /* Copy final part of signals from winner state to output and long-term filter states */
         psIndices->Seed = psDelDec->SeedInit[ Winner_ind ];
@@ -570,8 +673,7 @@ static OPUS_INLINE void silk_noise_shape_quantizer_del_dec_neon(
     opus_int            decisionDelay           /* I                                        */
 )
 {
-    opus_int     i, j, k, Winner_ind, RDmin_ind, RDmax_ind, last_smple_idx;
-    opus_int32   Winner_rand_state;
+    opus_int     i, j, Winner_ind, last_smple_idx;
     opus_int32   LTP_pred_Q14, n_LTP_Q14;
     opus_int32   RDmin_Q10, RDmax_Q10;
     opus_int32   Gain_Q10;
@@ -583,13 +685,16 @@ static OPUS_INLINE void silk_noise_shape_quantizer_del_dec_neon(
     const uint32x4_t rand_multiplier_u32x4 = vdupq_n_u32( RAND_MULTIPLIER );
     const uint32x4_t rand_increment_u32x4 = vdupq_n_u32( RAND_INCREMENT );
 
-    VARDECL( NSQ_samples_struct, psSampleState );
-    SAVE_STACK;
+    const int32x4_t lanes = { 0, 1, 2, 3 };
+    const uint32x4_t active = vcltq_s32( lanes, vdupq_n_s32( nStatesDelayedDecision ) );
+    static const opus_uint8 identity[ 4 ] = { 0, 1, 2, 3 };
+    int32x4_t Seed_s32x4 = vld1q_s32( psDelDec->Seed );
+    int32x4_t RD_Q10_s32x4 = vld1q_s32( psDelDec->RD_Q10 );
+    int32x4_t Diff_Q14_s32x4 = vld1q_s32( psDelDec->Diff_Q14 );
+    int32x4_t LF_AR_Q14_s32x4 = vld1q_s32( psDelDec->LF_AR_Q14 );
 
-    silk_assert( nStatesDelayedDecision > 0 );
+    silk_assert( nStatesDelayedDecision == 3 || nStatesDelayedDecision == 4 );
     silk_assert( ( shapingLPCOrder & 1 ) == 0 );   /* check that order is even */
-    ALLOC( psSampleState, 2, NSQ_samples_struct );
-    OPUS_CLEAR(psSampleState, 2);
 
     shp_lag_ptr  = &NSQ->sLTP_shp_Q14[ NSQ->sLTP_shp_buf_idx - lag + HARM_SHAPE_FIR_TAPS / 2 ];
     pred_lag_ptr = &sLTP_Q15[ NSQ->sLTP_buf_idx - lag + LTP_ORDER / 2 ];
@@ -608,7 +713,8 @@ static OPUS_INLINE void silk_noise_shape_quantizer_del_dec_neon(
     silk_short_prediction_create_arch_coef_neon_local( a_Q12_arch, a_Q12, predictLPCOrder );
 
     for( i = 0; i < length; i++ ) {
-        int32x4_t Seed_s32x4, LPC_pred_Q14_s32x4;
+        int32x4_t LPC_pred_Q14_s32x4;
+        int32x4_t best_q, alternate_q, best_rd, alternate_rd;
         int32x4_t sign_s32x4, tmp1_s32x4, tmp2_s32x4;
         int32x4_t n_AR_Q14_s32x4, n_LF_Q14_s32x4;
         int32x2_t AR_shp_Q28_s32x2;
@@ -644,9 +750,7 @@ static OPUS_INLINE void silk_noise_shape_quantizer_del_dec_neon(
         }
 
         /* Generate dither */
-        Seed_s32x4 = vld1q_s32( psDelDec->Seed );
         Seed_s32x4 = vreinterpretq_s32_u32( vmlaq_u32( rand_increment_u32x4, vreinterpretq_u32_s32( Seed_s32x4 ), rand_multiplier_u32x4 ) );
-        vst1q_s32( psDelDec->Seed, Seed_s32x4 );
 
         /* Short-term prediction */
         LPC_pred_Q14_s32x4 = silk_noise_shape_quantizer_short_prediction_neon_local(psDelDec->sLPC_Q14[ NSQ_LPC_BUF_LENGTH - 16 + i ], a_Q12_arch, predictLPCOrder);
@@ -654,7 +758,7 @@ static OPUS_INLINE void silk_noise_shape_quantizer_del_dec_neon(
 
         /* Noise shape feedback */
         /* Output of lowpass section */
-        tmp2_s32x4 = silk_SMLAWB_lane0_neon( vld1q_s32( psDelDec->Diff_Q14 ), vld1q_s32( psDelDec->sAR2_Q14[ 0 ] ), warping_Q16_s32x2 );
+        tmp2_s32x4 = silk_SMLAWB_lane0_neon( Diff_Q14_s32x4, vld1q_s32( psDelDec->sAR2_Q14[ 0 ] ), warping_Q16_s32x2 );
         /* Output of allpass section */
         tmp1_s32x4 = vsubq_s32( vld1q_s32( psDelDec->sAR2_Q14[ 1 ] ), tmp2_s32x4 );
         tmp1_s32x4 = silk_SMLAWB_lane0_neon( vld1q_s32( psDelDec->sAR2_Q14[ 0 ] ), tmp1_s32x4, warping_Q16_s32x2 );
@@ -679,10 +783,10 @@ static OPUS_INLINE void silk_noise_shape_quantizer_del_dec_neon(
         vst1q_s32( psDelDec->sAR2_Q14[ shapingLPCOrder - 1 ], tmp1_s32x4 );
         n_AR_Q14_s32x4 = vaddq_s32( n_AR_Q14_s32x4, vqdmulhq_lane_s32( tmp1_s32x4, AR_shp_Q28_s32x2, 1 ) );
         n_AR_Q14_s32x4 = vshlq_n_s32( n_AR_Q14_s32x4, 1 );                                                                                        /* Q11 -> Q12 */
-        n_AR_Q14_s32x4 = vaddq_s32( n_AR_Q14_s32x4, vqdmulhq_n_s32( vld1q_s32( psDelDec->LF_AR_Q14 ), silk_LSHIFT32( Tilt_Q14, 16 ) >> 1 ) );     /* Q12 */
+        n_AR_Q14_s32x4 = vaddq_s32( n_AR_Q14_s32x4, vqdmulhq_n_s32( LF_AR_Q14_s32x4, silk_LSHIFT32( Tilt_Q14, 16 ) >> 1 ) );     /* Q12 */
         n_AR_Q14_s32x4 = vshlq_n_s32( n_AR_Q14_s32x4, 2 );                                                                                        /* Q12 -> Q14 */
         n_LF_Q14_s32x4 = vqdmulhq_n_s32( vld1q_s32( psDelDec->Shape_Q14[ *smpl_buf_idx ] ), LF_shp_Q29 );                                         /* Q12 */
-        n_LF_Q14_s32x4 = vaddq_s32( n_LF_Q14_s32x4, vqdmulhq_n_s32( vld1q_s32( psDelDec->LF_AR_Q14 ), silk_LSHIFT32( LF_shp_Q14 >> 16 , 15 ) ) ); /* Q12 */
+        n_LF_Q14_s32x4 = vaddq_s32( n_LF_Q14_s32x4, vqdmulhq_n_s32( LF_AR_Q14_s32x4, silk_LSHIFT32( LF_shp_Q14 >> 16 , 15 ) ) ); /* Q12 */
         n_LF_Q14_s32x4 = vshlq_n_s32( n_LF_Q14_s32x4, 2 );                                                                                        /* Q12 -> Q14 */
 
         /* Input minus prediction plus noise feedback                       */
@@ -756,170 +860,98 @@ static OPUS_INLINE void silk_noise_shape_quantizer_del_dec_neon(
             rd2_Q10_s32x4 = vmlal_s16( rd2_Q10_s32x4, rr_Q10_s16x4, rr_Q10_s16x4 );
             rd2_Q10_s32x4 = vshrq_n_s32( rd2_Q10_s32x4, 10 );
 
-            tmp2_s32x4 = vld1q_s32( psDelDec->RD_Q10 );
-            tmp1_s32x4 = vaddq_s32( tmp2_s32x4, vminq_s32( rd1_Q10_s32x4, rd2_Q10_s32x4 ) );
-            tmp2_s32x4 = vaddq_s32( tmp2_s32x4, vmaxq_s32( rd1_Q10_s32x4, rd2_Q10_s32x4 ) );
-            vst1q_s32( psSampleState[ 0 ].RD_Q10, tmp1_s32x4 );
-            vst1q_s32( psSampleState[ 1 ].RD_Q10, tmp2_s32x4 );
+            /* Keep the second quantization level on a tie, as in the original search. */
+            best_rd = vaddq_s32( RD_Q10_s32x4, vminq_s32( rd1_Q10_s32x4, rd2_Q10_s32x4 ) );
+            alternate_rd = vaddq_s32( RD_Q10_s32x4, vmaxq_s32( rd1_Q10_s32x4, rd2_Q10_s32x4 ) );
             t_u32x4 = vcltq_s32( rd1_Q10_s32x4, rd2_Q10_s32x4 );
-            tmp1_s32x4 = vbslq_s32( t_u32x4, vmovl_s16( q1_Q10_s16x4 ), vmovl_s16( q2_Q10_s16x4 ) );
-            tmp2_s32x4 = vbslq_s32( t_u32x4, vmovl_s16( q2_Q10_s16x4 ), vmovl_s16( q1_Q10_s16x4 ) );
-            vst1q_s32( psSampleState[ 0 ].Q_Q10, tmp1_s32x4 );
-            vst1q_s32( psSampleState[ 1 ].Q_Q10, tmp2_s32x4 );
+            best_q = vbslq_s32( t_u32x4, vmovl_s16( q1_Q10_s16x4 ), vmovl_s16( q2_Q10_s16x4 ) );
+            alternate_q = vbslq_s32( t_u32x4, vmovl_s16( q2_Q10_s16x4 ), vmovl_s16( q1_Q10_s16x4 ) );
         }
 
-        {
-            /* Update states for best quantization */
-            int32x4_t exc_Q14_s32x4, LPC_exc_Q14_s32x4, xq_Q14_s32x4, sLF_AR_shp_Q14_s32x4;
-
-            /* Quantized excitation */
-            exc_Q14_s32x4 = vshlq_n_s32( tmp1_s32x4, 4 );
-            exc_Q14_s32x4 = veorq_s32( exc_Q14_s32x4, sign_s32x4 );
-            exc_Q14_s32x4 = vsubq_s32( exc_Q14_s32x4, sign_s32x4 );
-
-            /* Add predictions */
-            LPC_exc_Q14_s32x4 = vaddq_s32( exc_Q14_s32x4, vdupq_n_s32( LTP_pred_Q14 ) );
-            xq_Q14_s32x4      = vaddq_s32( LPC_exc_Q14_s32x4, LPC_pred_Q14_s32x4 );
-
-            /* Update states */
-            tmp1_s32x4 = vsubq_s32( xq_Q14_s32x4, vshlq_n_s32( vdupq_n_s32( x_Q10[ i ] ), 4 ) );
-            vst1q_s32( psSampleState[ 0 ].Diff_Q14, tmp1_s32x4 );
-            sLF_AR_shp_Q14_s32x4 = vsubq_s32( tmp1_s32x4, n_AR_Q14_s32x4 );
-            vst1q_s32( psSampleState[ 0 ].sLTP_shp_Q14, vsubq_s32( sLF_AR_shp_Q14_s32x4, n_LF_Q14_s32x4 ) );
-            vst1q_s32( psSampleState[ 0 ].LF_AR_Q14, sLF_AR_shp_Q14_s32x4 );
-            vst1q_s32( psSampleState[ 0 ].LPC_exc_Q14, LPC_exc_Q14_s32x4 );
-            vst1q_s32( psSampleState[ 0 ].xq_Q14, xq_Q14_s32x4 );
-
-            /* Quantized excitation */
-            exc_Q14_s32x4 = vshlq_n_s32( tmp2_s32x4, 4 );
-            exc_Q14_s32x4 = veorq_s32( exc_Q14_s32x4, sign_s32x4 );
-            exc_Q14_s32x4 = vsubq_s32( exc_Q14_s32x4, sign_s32x4 );
-
-            /* Add predictions */
-            LPC_exc_Q14_s32x4 = vaddq_s32( exc_Q14_s32x4, vdupq_n_s32( LTP_pred_Q14 ) );
-            xq_Q14_s32x4      = vaddq_s32( LPC_exc_Q14_s32x4, LPC_pred_Q14_s32x4 );
-
-            /* Update states */
-            tmp1_s32x4 = vsubq_s32( xq_Q14_s32x4, vshlq_n_s32( vdupq_n_s32( x_Q10[ i ] ), 4 ) );
-            vst1q_s32( psSampleState[ 1 ].Diff_Q14, tmp1_s32x4 );
-            sLF_AR_shp_Q14_s32x4 = vsubq_s32( tmp1_s32x4, n_AR_Q14_s32x4 );
-            vst1q_s32( psSampleState[ 1 ].sLTP_shp_Q14, vsubq_s32( sLF_AR_shp_Q14_s32x4, n_LF_Q14_s32x4 ) );
-            vst1q_s32( psSampleState[ 1 ].LF_AR_Q14, sLF_AR_shp_Q14_s32x4 );
-            vst1q_s32( psSampleState[ 1 ].LPC_exc_Q14, LPC_exc_Q14_s32x4 );
-            vst1q_s32( psSampleState[ 1 ].xq_Q14, xq_Q14_s32x4 );
-        }
-
-        *smpl_buf_idx = *smpl_buf_idx ? ( *smpl_buf_idx - 1 ) : ( DECISION_DELAY - 1);
-        last_smple_idx = *smpl_buf_idx + decisionDelay + DECISION_DELAY;
-        if( last_smple_idx >= DECISION_DELAY ) last_smple_idx -= DECISION_DELAY;
+        *smpl_buf_idx = *smpl_buf_idx ? ( *smpl_buf_idx - 1 ) : ( DECISION_DELAY - 1 );
+        last_smple_idx = *smpl_buf_idx + decisionDelay;
         if( last_smple_idx >= DECISION_DELAY ) last_smple_idx -= DECISION_DELAY;
 
-        /* Find winner */
-        RDmin_Q10 = psSampleState[ 0 ].RD_Q10[ 0 ];
-        Winner_ind = 0;
-        for( k = 1; k < nStatesDelayedDecision; k++ ) {
-            if( psSampleState[ 0 ].RD_Q10[ k ] < RDmin_Q10 ) {
-                RDmin_Q10 = psSampleState[ 0 ].RD_Q10[ k ];
-                Winner_ind = k;
-            }
-        }
-
-        /* clear unused part of RD_Q10 to avoid overflows */
-        if( nStatesDelayedDecision < NEON_MAX_DEL_DEC_STATES )
+        /* Choose the winner before penalizing incompatible histories. */
+        Winner_ind = nsq_winner( best_rd, active );
         {
-            OPUS_CLEAR(psSampleState[0].RD_Q10 + nStatesDelayedDecision, NEON_MAX_DEL_DEC_STATES - nStatesDelayedDecision);
-            OPUS_CLEAR(psSampleState[1].RD_Q10 + nStatesDelayedDecision, NEON_MAX_DEL_DEC_STATES - nStatesDelayedDecision);
+            const opus_uint8 *owner = &psDelDec->owner[ 4 * last_smple_idx ];
+            const uint8x16_t bytes = { 0,1,2,3, 0,1,2,3, 0,1,2,3, 0,1,2,3 };
+            int32x4_t previous = nsq_shuffle( vld1q_s32( psDelDec->RandState[ last_smple_idx ] ),
+                nsq_owner_order( owner ) );
+            int32x4_t winner = nsq_shuffle( previous,
+                vaddq_u8( bytes, vdupq_n_u8( (opus_uint8)( 4 * Winner_ind ) ) ) );
+            uint32x4_t penalty = vshrq_n_u32( vmvnq_u32( vceqq_s32( previous, winner ) ), 5 );
+            best_rd = vaddq_s32( best_rd, vreinterpretq_s32_u32( penalty ) );
+            alternate_rd = vaddq_s32( alternate_rd, vreinterpretq_s32_u32( penalty ) );
         }
 
-        /* Increase RD values of expired states */
-        {
-            uint32x4_t t_u32x4;
-            Winner_rand_state = psDelDec->RandState[ last_smple_idx ][ Winner_ind ];
-            t_u32x4 = vceqq_s32( vld1q_s32( psDelDec->RandState[ last_smple_idx ] ), vdupq_n_s32( Winner_rand_state ) );
-            t_u32x4 = vmvnq_u32( t_u32x4 );
-            t_u32x4 = vshrq_n_u32( t_u32x4, 5 );
-            tmp1_s32x4 = vld1q_s32( psSampleState[ 0 ].RD_Q10 );
-            tmp2_s32x4 = vld1q_s32( psSampleState[ 1 ].RD_Q10 );
-            tmp1_s32x4 = vaddq_s32( tmp1_s32x4, vreinterpretq_s32_u32( t_u32x4 ) );
-            tmp2_s32x4 = vaddq_s32( tmp2_s32x4, vreinterpretq_s32_u32( t_u32x4 ) );
-            vst1q_s32( psSampleState[ 0 ].RD_Q10, tmp1_s32x4 );
-            vst1q_s32( psSampleState[ 1 ].RD_Q10, tmp2_s32x4 );
-
-            /* Find worst in first set and best in second set */
-            RDmax_Q10 = psSampleState[ 0 ].RD_Q10[ 0 ];
-            RDmin_Q10 = psSampleState[ 1 ].RD_Q10[ 0 ];
-            RDmax_ind = 0;
-            RDmin_ind = 0;
-            for( k = 1; k < nStatesDelayedDecision; k++ ) {
-                /* find worst in first set */
-                if( psSampleState[ 0 ].RD_Q10[ k ] > RDmax_Q10 ) {
-                    RDmax_Q10 = psSampleState[ 0 ].RD_Q10[ k ];
-                    RDmax_ind = k;
-                }
-                /* find best in second set */
-                if( psSampleState[ 1 ].RD_Q10[ k ] < RDmin_Q10 ) {
-                    RDmin_Q10 = psSampleState[ 1 ].RD_Q10[ k ];
-                    RDmin_ind = k;
-                }
-            }
-        }
-
-        /* Replace a state if best from second set outperforms worst in first set */
+        /* Only a strictly better alternate may replace the worst active path.
+           Find the source and destination indices only when a copy is needed. */
+        RDmax_Q10 = nsq_max4( vbslq_s32( active, best_rd, vdupq_n_s32( silk_int32_MIN ) ) );
+        RDmin_Q10 = nsq_min4( vbslq_s32( active, alternate_rd, vdupq_n_s32( silk_int32_MAX ) ) );
         if( RDmin_Q10 < RDmax_Q10 ) {
-            opus_int32 (*ptr)[NEON_MAX_DEL_DEC_STATES] = psDelDec->RandState;
-            const int numOthers = (int)( ( sizeof( NSQ_del_decs_struct ) - sizeof( ( (NSQ_del_decs_struct *)0 )->sLPC_Q14 ) )
-                / ( NEON_MAX_DEL_DEC_STATES * sizeof( opus_int32 ) ) );
-            /* Only ( predictLPCOrder - 1 ) of sLPC_Q14 buffer need to be updated, though the first several     */
-            /* useless sLPC_Q14[] will be different comparing with C when predictLPCOrder < NSQ_LPC_BUF_LENGTH. */
-            /* Here just update constant ( NSQ_LPC_BUF_LENGTH - 1 ) for simplicity.                             */
-            for( j = i + 1; j < i + NSQ_LPC_BUF_LENGTH; j++ ) {
-                psDelDec->sLPC_Q14[ j ][ RDmax_ind ] = psDelDec->sLPC_Q14[ j ][ RDmin_ind ];
-            }
-            for( j = 0; j < numOthers; j++ ) {
-                ptr[ j ][ RDmax_ind ] = ptr[ j ][ RDmin_ind ];
-            }
+            const uint8x16_t bytes = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+            int dst = nsq_first_equal( best_rd, RDmax_Q10 );
+            int src = nsq_first_equal( alternate_rd, RDmin_Q10 );
+            uint32x4_t replace = vceqq_s32( lanes, vdupq_n_s32( dst ) );
+            uint8x16_t delta = vdupq_n_u8( (opus_uint8)( 4 * ( src - dst ) ) );
+            uint8x16_t order = vaddq_u8( bytes, vandq_u8( vreinterpretq_u8_u32( replace ), delta ) );
 
-            psSampleState[ 0 ].Q_Q10[ RDmax_ind ] = psSampleState[ 1 ].Q_Q10[ RDmin_ind ];
-            psSampleState[ 0 ].RD_Q10[ RDmax_ind ] = psSampleState[ 1 ].RD_Q10[ RDmin_ind ];
-            psSampleState[ 0 ].xq_Q14[ RDmax_ind ] = psSampleState[ 1 ].xq_Q14[ RDmin_ind ];
-            psSampleState[ 0 ].LF_AR_Q14[ RDmax_ind ] = psSampleState[ 1 ].LF_AR_Q14[ RDmin_ind ];
-            psSampleState[ 0 ].Diff_Q14[ RDmax_ind ] = psSampleState[ 1 ].Diff_Q14[ RDmin_ind ];
-            psSampleState[ 0 ].sLTP_shp_Q14[ RDmax_ind ] = psSampleState[ 1 ].sLTP_shp_Q14[ RDmin_ind ];
-            psSampleState[ 0 ].LPC_exc_Q14[ RDmax_ind ] = psSampleState[ 1 ].LPC_exc_Q14[ RDmin_ind ];
+            nsq_copy_path( psDelDec, i, dst, src, order );
+            best_q = vbslq_s32( replace, nsq_shuffle( alternate_q, order ), best_q );
+            best_rd = vbslq_s32( replace, vdupq_n_s32( RDmin_Q10 ), best_rd );
+            Seed_s32x4 = nsq_shuffle( Seed_s32x4, order );
+            sign_s32x4 = vshrq_n_s32( Seed_s32x4, 31 );
+            LPC_pred_Q14_s32x4 = nsq_shuffle( LPC_pred_Q14_s32x4, order );
+            n_AR_Q14_s32x4 = nsq_shuffle( n_AR_Q14_s32x4, order );
+            n_LF_Q14_s32x4 = nsq_shuffle( n_LF_Q14_s32x4, order );
         }
 
-        /* Write samples from winner to output and long-term filter states */
+        /* Read the delayed output before recycling the slot, including
+           decisionDelay == DECISION_DELAY, where both indices coincide. */
         if( subfr > 0 || i >= decisionDelay ) {
-            pulses[  i - decisionDelay ] = (opus_int8)silk_RSHIFT_ROUND( psDelDec->Q_Q10[ last_smple_idx ][ Winner_ind ], 10 );
+            int lane = psDelDec->owner[ 4 * last_smple_idx + Winner_ind ];
+            pulses[ i - decisionDelay ] = (opus_int8)silk_RSHIFT_ROUND( psDelDec->Q_Q10[ last_smple_idx ][ lane ], 10 );
             xq[ i - decisionDelay ] = (opus_int16)silk_SAT16( silk_RSHIFT_ROUND(
-                silk_SMULWW( psDelDec->Xq_Q14[ last_smple_idx ][ Winner_ind ], delayedGain_Q10[ last_smple_idx ] ), 8 ) );
-            NSQ->sLTP_shp_Q14[ NSQ->sLTP_shp_buf_idx - decisionDelay ] = psDelDec->Shape_Q14[ last_smple_idx ][ Winner_ind ];
-            sLTP_Q15[          NSQ->sLTP_buf_idx     - decisionDelay ] = psDelDec->Pred_Q15[  last_smple_idx ][ Winner_ind ];
+                silk_SMULWW( psDelDec->Xq_Q14[ last_smple_idx ][ lane ], delayedGain_Q10[ last_smple_idx ] ), 8 ) );
+            NSQ->sLTP_shp_Q14[ NSQ->sLTP_shp_buf_idx - decisionDelay ] = psDelDec->Shape_Q14[ last_smple_idx ][ lane ];
+            sLTP_Q15[ NSQ->sLTP_buf_idx - decisionDelay ] = psDelDec->Pred_Q15[ last_smple_idx ][ lane ];
         }
         NSQ->sLTP_shp_buf_idx++;
         NSQ->sLTP_buf_idx++;
 
-        /* Update states */
-        vst1q_s32( psDelDec->LF_AR_Q14, vld1q_s32( psSampleState[ 0 ].LF_AR_Q14 ) );
-        vst1q_s32( psDelDec->Diff_Q14, vld1q_s32( psSampleState[ 0 ].Diff_Q14 ) );
-        vst1q_s32( psDelDec->sLPC_Q14[ NSQ_LPC_BUF_LENGTH + i ], vld1q_s32( psSampleState[ 0 ].xq_Q14 ) );
-        vst1q_s32( psDelDec->Xq_Q14[ *smpl_buf_idx ], vld1q_s32( psSampleState[ 0 ].xq_Q14 ) );
-        tmp1_s32x4 = vld1q_s32( psSampleState[ 0 ].Q_Q10 );
-        vst1q_s32( psDelDec->Q_Q10[ *smpl_buf_idx ], tmp1_s32x4 );
-        vst1q_s32( psDelDec->Pred_Q15[ *smpl_buf_idx ], vshlq_n_s32( vld1q_s32( psSampleState[ 0 ].LPC_exc_Q14 ), 1 ) );
-        vst1q_s32( psDelDec->Shape_Q14[ *smpl_buf_idx ], vld1q_s32( psSampleState[ 0 ].sLTP_shp_Q14 ) );
-        tmp1_s32x4 = vrshrq_n_s32( tmp1_s32x4, 10 );
-        tmp1_s32x4 = vreinterpretq_s32_u32( vaddq_u32( vreinterpretq_u32_s32(
-            vld1q_s32( psDelDec->Seed ) ), vreinterpretq_u32_s32( tmp1_s32x4 ) ) );
-        vst1q_s32( psDelDec->Seed, tmp1_s32x4 );
-        vst1q_s32( psDelDec->RandState[ *smpl_buf_idx ], tmp1_s32x4 );
-        vst1q_s32( psDelDec->RD_Q10, vld1q_s32( psSampleState[ 0 ].RD_Q10 ) );
-        delayedGain_Q10[ *smpl_buf_idx ] = Gain_Q10;
+        /* Reconstruct only the survivors, using the selected parent's dither,
+           prediction and feedback. The newest row is always in lane order. */
+        {
+            int slot = *smpl_buf_idx;
+            int32x4_t exc = vshlq_n_s32( best_q, 4 );
+            int32x4_t lpc_exc, xq_vec;
+            exc = vsubq_s32( veorq_s32( exc, sign_s32x4 ), sign_s32x4 );
+            lpc_exc = vaddq_s32( exc, vdupq_n_s32( LTP_pred_Q14 ) );
+            xq_vec = vaddq_s32( lpc_exc, LPC_pred_Q14_s32x4 );
+            Diff_Q14_s32x4 = vsubq_s32( xq_vec, vshlq_n_s32( vdupq_n_s32( x_Q10[ i ] ), 4 ) );
+            LF_AR_Q14_s32x4 = vsubq_s32( Diff_Q14_s32x4, n_AR_Q14_s32x4 );
+            Seed_s32x4 = vreinterpretq_s32_u32( vaddq_u32( vreinterpretq_u32_s32( Seed_s32x4 ),
+                vreinterpretq_u32_s32( vrshrq_n_s32( best_q, 10 ) ) ) );
+            RD_Q10_s32x4 = vandq_s32( best_rd, vreinterpretq_s32_u32( active ) );
+
+            vst1q_s32( psDelDec->sLPC_Q14[ NSQ_LPC_BUF_LENGTH + i ], xq_vec );
+            vst1q_s32( psDelDec->Xq_Q14[ slot ], xq_vec );
+            vst1q_s32( psDelDec->Q_Q10[ slot ], best_q );
+            vst1q_s32( psDelDec->Pred_Q15[ slot ], vshlq_n_s32( lpc_exc, 1 ) );
+            vst1q_s32( psDelDec->Shape_Q14[ slot ], vsubq_s32( LF_AR_Q14_s32x4, n_LF_Q14_s32x4 ) );
+            vst1q_s32( psDelDec->RandState[ slot ], Seed_s32x4 );
+            silk_memcpy( psDelDec->owner + 4 * slot, identity, sizeof( identity ) );
+            delayedGain_Q10[ slot ] = Gain_Q10;
+        }
     }
+    vst1q_s32( psDelDec->Seed, Seed_s32x4 );
+    vst1q_s32( psDelDec->RD_Q10, RD_Q10_s32x4 );
+    vst1q_s32( psDelDec->Diff_Q14, Diff_Q14_s32x4 );
+    vst1q_s32( psDelDec->LF_AR_Q14, LF_AR_Q14_s32x4 );
     /* Update LPC states */
     silk_memcpy( psDelDec->sLPC_Q14[ 0 ], psDelDec->sLPC_Q14[ length ], NEON_MAX_DEL_DEC_STATES * NSQ_LPC_BUF_LENGTH * sizeof( opus_int32 ) );
-
-    RESTORE_STACK;
 }
 
 static OPUS_INLINE void silk_SMULWB_8_neon(
