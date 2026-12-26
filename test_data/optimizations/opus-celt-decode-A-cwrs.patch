@@ -1,0 +1,85 @@
+diff --git a/celt/cwrs.c b/celt/cwrs.c
+index 1189e61d0e80c2bbaea8aa07a20fab49b4c2355b..1fbeb25edba9b30239cdb106e513b908fc7d61e3 100644
+--- a/celt/cwrs.c
++++ b/celt/cwrs.c
+@@ -515,6 +515,10 @@
+                15345233, 104692735, 628496897, 3375210671U }
+ };
+
++static OPUS_INLINE int cwrs_direct_supported(int n,int k){
++  return n>=2 && n<=24 && k>0 && k<=(n<=16?12:9);
++}
++
+ static OPUS_INLINE opus_uint32 icwrs_direct(int n,const int *y){
+   opus_uint32 index=y[n-1]<0;
+   int k=abs(y[n-1]);
+@@ -535,7 +539,7 @@
+ void encode_pulses(const int *_y,int _n,int _k,ec_enc *_enc){
+   celt_assert(_k>0);
+ #if defined(__aarch64__) && defined(__GNUC__)
+-  if(_n>=2 && _n<=24 && _k>0 && _k<=(_n<=16?12:9)){
++  if(cwrs_direct_supported(_n,_k)){
+     const opus_uint32 *row=CELT_PVQ_U_DIRECT[_n-2];
+     ec_enc_uint(_enc,icwrs_direct(_n,_y),row[_k]+row[_k+1]);
+     return;
+@@ -552,6 +556,60 @@
+   opus_val32  yy=0;
+   celt_assert(_k>0);
+   celt_assert(_n>1);
++#if defined(__aarch64__) && defined(__GNUC__)
++  /* Reuse the encoder's rows. Both n and k only decrease, so the
++     initial bounds also cover every subsequent read of column k+1. */
++  if(cwrs_direct_supported(_n,_k)){
++    /* Sum of squared magnitudes = K + sum(mag*(mag-1)). Only a
++       magnitude >= 2 needs a correction. K*K <= 144, exactly representable
++       in either numeric mode. */
++    int norm=_k;
++    while(_n>2 && _k>1){
++      const opus_uint32 *row=CELT_PVQ_U_DIRECT[_n-2];
++      const opus_uint32 one=row[_k-1];
++      const opus_uint32 zero=row[_k];
++      const opus_uint32 neg=row[_k+1];
++      const int negative=_i>=neg;
++      int mag;
++      int value;
++      /* Fold ranks >= neg onto [0,zero). After folding, [one,zero)
++         gives +/-1 and [zero,neg) gives 0. A zero is never negative. */
++      _i-=negative?neg:0;
++      if(opus_likely(_i>=one)){
++        mag=_i<zero;
++        value=mag-2*negative;
++        _i-=mag?one:zero;
++        _k-=mag;
++      }
++      else{
++        /* The rank is below U(n,k-1). Start the search at k-2. */
++        k0=_k;
++        _k-=2;
++        while(row[_k]>_i)_k--;
++        _i-=row[_k];
++        mag=k0-_k;
++        norm+=mag*(mag-1);
++        value=negative?-mag:mag;
++      }
++      *_y++=value;
++      _n--;
++    }
++    /* With one pulse left, positive positions are ranked forwards
++       and negative positions backwards. Both have zero correction. */
++    if(_k<=1){
++      OPUS_CLEAR(_y,_n);
++      if(_k){
++        int negative=_i>=(opus_uint32)_n;
++        opus_uint32 pos=negative?2U*(opus_uint32)_n-1-_i:_i;
++        _y[pos]=negative?-1:1;
++      }
++      return (opus_val32)norm;
++    }
++    /* Remove the remaining pulses from the initial K before the
++       common two-dimensional tail adds their squared magnitudes. */
++    yy=(opus_val32)(norm-_k);
++  }
++#endif
+   while(_n>2){
+     opus_uint32 q;
+     /*Lots of pulses case:*/
