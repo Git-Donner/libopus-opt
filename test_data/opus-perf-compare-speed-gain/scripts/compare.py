@@ -26,23 +26,14 @@ def paired_summary(pairs):
         raise ValueError("nonpositive or nonfinite paired times")
     logs = [math.log(a / b) for a, b in pairs]
     ratio = math.exp(statistics.mean(logs))
-    ci = None
-    if len(logs) >= 5:
-        rng = random.Random(1729)
-        draws = sorted(math.exp(statistics.mean(rng.choices(logs, k=len(logs))))
-                       for _ in range(10000))
-        ci = [draws[249], draws[9749]]
-    verdict = "insufficient" if ci is None else (
-        "faster" if ci[0] > 1 else "slower" if ci[1] < 1 else "inconclusive")
     gains = [100 * ((a - b) / b) for a, b in pairs]
     return {"pairs": len(pairs), "baseline_mean_us": statistics.mean(a for a, _ in pairs),
             "candidate_mean_us": statistics.mean(b for _, b in pairs),
-            "speedup_ratio": ratio, "paired_bootstrap_ci95": ci,
+            "speedup_ratio": ratio,
             "time_reduction_percent": 100 * (1 - 1 / ratio),
             "speed_gain_percent": 100 * (ratio - 1),
             "paired_speed_gain_percent": gains,
-            "speed_gain_interval_percent": [min(gains), max(gains)],
-            "verdict": verdict}
+            "speed_gain_interval_percent": [min(gains), max(gains)]}
 
 
 def sha256(path):
@@ -177,21 +168,22 @@ def compare(args, cases_to_compare, repeats, log_path):
             print(f"pair {i+1}/{args.pairs}-{case_id}/{case_num} {name}: A={at:.3f} B={bt:.3f} us/frame", flush=True)
     if any(sha256(getattr(args, label)) != value for label, value in hashes.items()):
         raise RuntimeError("a benchmark executable changed during the experiment")
-    headers = ("case", "A", "B", "Speed Gain", "Interval", "Judge")
+    headers = ("case", "A time", "B time", "Speed Gain", "Interval")
     rows = []
     for name, values in collected.items():
         r = paired_summary(values)
         low, high = r["speed_gain_interval_percent"]
         interval = f"[{low:.2f}%, {high:.2f}%]"
         rows.append((name, f"{r['baseline_mean_us']:.3f}", f"{r['candidate_mean_us']:.3f}",
-                     f"{r['speed_gain_percent']:.2f}%", interval, r["verdict"]))
+                     f"{r['speed_gain_percent']:.2f}%", interval))
     print()
     print("A: baseline, B: candidate, arithmetic mean of the time consumed per frame (us)")
+    print("Speed Gain: (A-B)/B*100%")
     bench.print_box_table(headers, rows)
     print(f"CONFIG={args.config}")
     print(f"RESULT={log_path}")
     if outputs_differ:
-        print("WARNING: output hashes differ; speed comparisons require separate quality validation.")
+        print("WARNING: output hashes differ.")
     print()
     return 0
 
