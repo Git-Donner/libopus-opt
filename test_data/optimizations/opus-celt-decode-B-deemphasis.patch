@@ -1,0 +1,121 @@
+diff --git a/celt/celt_decoder.c b/celt/celt_decoder.c
+index 6716fc676569806ffe29bc31d11017bbe8c7333b..f25abe617c7473305efc7edecf605145ddc8fc79 100644
+--- a/celt/celt_decoder.c
++++ b/celt/celt_decoder.c
+@@ -51,6 +51,14 @@
+ #include "celt_lpc.h"
+ #include "vq.h"
+
++#if defined(__aarch64__) && defined(__ARM_NEON) \
++    && (defined(OPUS_ARM_MAY_HAVE_NEON_INTR) || defined(OPUS_ARM_PRESUME_NEON_INTR)) \
++    && !defined(FIXED_POINT) && !defined(CUSTOM_MODES) \
++    && !defined(ENABLE_OPUS_CUSTOM_API) && !defined(ENABLE_QEXT)
++#include <arm_neon.h>
++#define CELT_DEEMPHASIS_DECIMATE_NEON
++#endif
++
+ #ifdef ENABLE_DEEP_PLC
+ #include "lpcnet.h"
+ #include "lpcnet_private.h"
+@@ -331,6 +339,83 @@
+    mem[1] = m1;
+ }
+
++#ifdef CELT_DEEMPHASIS_DECIMATE_NEON
++/* Keep the same rounding of the feedback product as the sample-by-sample
++   filter. Fusing it with the next addition changes the state. */
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC push_options
++#pragma GCC optimize ("fp-contract=off")
++#endif
++
++static OPUS_INLINE float32x2_t deemphasis_step_neon(float32x2_t x,
++      float32x2_t *m, float coef)
++{
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++   float32x2_t y = vadd_f32(x, *m);
++   *m = vmul_n_f32(y, coef);
++   return y;
++}
++
++/* Each lane carries one channel. Advance the filter at 48 kHz, keeping
++   only samples 0 and 2 (24 kHz) or 0 and 3 (16 kHz) from each group. */
++static void deemphasis_downsample_stereo(const celt_sig *left, const celt_sig *right,
++      opus_res *pcm, int N, int factor, float coef, celt_sig *mem)
++{
++   const float32x4_t bias = vdupq_n_f32(VERY_SMALL);
++   float32x2_t m = vld1_f32(mem);
++   int j;
++   for (j=0;j<N;j+=(factor == 3 ? 6 : 4))
++   {
++      float32x4_t l = vaddq_f32(vld1q_f32(left+j), bias);
++      float32x4_t r = vaddq_f32(vld1q_f32(right+j), bias);
++      float32x4_t x01 = vzip1q_f32(l, r);
++      float32x4_t x23 = vzip2q_f32(l, r);
++      float32x2_t y0, y2, y3;
++      y0 = deemphasis_step_neon(vget_low_f32(x01), &m, coef);
++      deemphasis_step_neon(vget_high_f32(x01), &m, coef);
++      y2 = deemphasis_step_neon(vget_low_f32(x23), &m, coef);
++      y3 = deemphasis_step_neon(vget_high_f32(x23), &m, coef);
++      if (factor == 3)
++      {
++         float32x2_t l45 = vadd_f32(vld1_f32(left+j+4), vget_low_f32(bias));
++         float32x2_t r45 = vadd_f32(vld1_f32(right+j+4), vget_low_f32(bias));
++         deemphasis_step_neon(vzip1_f32(l45, r45), &m, coef);
++         deemphasis_step_neon(vzip2_f32(l45, r45), &m, coef);
++      }
++      /* Interleaved output [L0, R0, Lfactor, Rfactor]. */
++      vst1q_f32(pcm, vmulq_n_f32(vcombine_f32(y0, factor == 3 ? y3 : y2), SIG2RES(1.f)));
++      pcm += 4;
++   }
++   vst1_f32(mem, m);
++}
++
++static void deemphasis_downsample_mono(const celt_sig *x, opus_res *pcm,
++      int N, int factor, float coef, celt_sig *mem)
++{
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++   float m = mem[0];
++   int j;
++   for (j=0;j<N;j+=factor)
++   {
++      float y = x[j] + VERY_SMALL + m;
++      m = coef * y;
++      *pcm++ = SIG2RES(y);
++      m = coef * (x[j+1] + VERY_SMALL + m);
++      if (factor == 3)
++         m = coef * (x[j+2] + VERY_SMALL + m);
++   }
++   mem[0] = m;
++}
++
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC pop_options
++#endif
++#endif
++
+ #ifndef RESYNTH
+ static
+ #endif
+@@ -350,6 +435,17 @@
+       deemphasis_stereo_simple(in, pcm, N, coef[0], mem, arch);
+       return;
+    }
++#ifdef CELT_DEEMPHASIS_DECIMATE_NEON
++   /* Process two output samples per channel without the scratch round trip. */
++   if (!accum && ((downsample == 2 && N%4 == 0) || (downsample == 3 && N%6 == 0)))
++   {
++      if (C == 2)
++         deemphasis_downsample_stereo(in[0], in[1], pcm, N, downsample, coef[0], mem);
++      else
++         deemphasis_downsample_mono(in[0], pcm, N, downsample, coef[0], mem);
++      return;
++   }
++#endif
+ #endif
+    (void)arch;
+    ALLOC(scratch, N, celt_sig);
